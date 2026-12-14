@@ -2,16 +2,18 @@
 
 布局：
 - 配置文件选择器（ComboBox 可编辑备注 + 新建/删除）
-- 命令列表（QScrollArea，每行5列：文本 | HEX | CRLF | 发送(行号) | 删除）
+- 命令列表（可选行注释，下方为文本 | 发送(行号) | HEX | CRLF | 删除）
 - 底部添加行按钮
 
 持久化：<config_dir>/cmd/index.json + cmd_{id}.json
 当前选中配置ID 记忆在 index.json 的 current 字段
 """
-import json
+import logging
+from math import ceil
+from uuid import uuid4
 
-from PySide6.QtCore import QPoint, Qt, Signal, QTimer
-from PySide6.QtGui import QFont, QMouseEvent
+from PySide6.QtCore import QEvent, QPoint, QSignalBlocker, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QCursor, QFont, QMouseEvent, QPainter, QPolygon, QTextCursor, QTextOption
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -21,25 +23,197 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QPushButton,
     QScrollArea,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
     QSizePolicy,
 )
 
 from config.app_config import config, get_config_dir, tx_history
+from config.command_store import CommandStore
 from config.layout import (
     EXT_CMD_DRAG_LINE_HEIGHT,
     EXT_CMD_OUTER_LEFT_MARGIN,
     EXT_CMD_ROW_HEIGHT,
     EXT_CMD_VIEW_RIGHT_MARGIN,
+    TOOLTIP_EDGE_GAP_PX,
 )
-from config.runtime import EXT_CMD_MAX_CONFIGS, EXT_CMD_MAX_ROWS, UI_DEBOUNCE_INTERVAL_MS
+from config.runtime import EMOJI_POPUP_DELAY_MS, EXT_CMD_MAX_CONFIGS, EXT_CMD_MAX_ROWS
 from config.theme import THEME_COLORS
-from config.ui import EMOJI_BUTTON_TEXTS
+from config.ui import EMOJI_BUTTON_TEXTS, EXT_CMD_FONT_SIZE_PT
 from core.data_converter import append_crlf, bytes_to_hex
 from gui.emoji_button import EmojiButton
 from gui.rounded_scroll_bar import RoundedScrollBar, configure_combo_popup
-from utils.font_manager import apply_display_fallbacks, get_display_font_css_stack
+from utils import diagnostics
+from utils.font_manager import apply_display_fallbacks, get_display_font, get_display_font_css_stack
+
+
+class _CommandPreview(QTextEdit):
+    """整个面板共用一个只读浮层，跟随悬停输入框及其所在行。"""
+
+    def __init__(self, panel: QWidget) -> None:
+        super().__init__(panel)
+        self.setObjectName("extCmdPreview")
+        self.setReadOnly(True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setFont(get_display_font(EXT_CMD_FONT_SIZE_PT))
+        self.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.hide()
+        self._editor: QLineEdit | None = None
+        self._delay = QTimer(self, singleShot=True, interval=EMOJI_POPUP_DELAY_MS)
+        self._delay.timeout.connect(self._refresh)
+
+    def eventFilter(self, watched, event) -> bool:
+        if not isinstance(watched, QLineEdit):
+            if event.type() == QEvent.Type.LayoutRequest and watched is self.parentWidget()._rows_container:
+                QTimer.singleShot(0, self.reposition)
+            return super().eventFilter(watched, event)
+        kind = event.type()
+        if kind == QEvent.Type.Enter:
+            self._stop()
+            self._editor = watched
+            watched.textChanged.connect(self._refresh)
+            watched.cursorPositionChanged.connect(self._follow_cursor)
+            self._delay.start()
+        elif watched is self._editor:
+            if kind in (QEvent.Type.Leave, QEvent.Type.Hide, QEvent.Type.WindowDeactivate):
+                self._stop()
+            elif kind in (QEvent.Type.Resize, QEvent.Type.FontChange):
+                self._refresh()
+        return False
+
+    def _stop(self) -> None:
+        self._delay.stop()
+        if self._editor is not None:
+            self._editor.textChanged.disconnect(self._refresh)
+            self._editor.cursorPositionChanged.disconnect(self._follow_cursor)
+            self._editor = None
+        self.hide()
+
+    def reposition(self) -> None:
+        """滚动、重排后即使鼠标没动，也不要在原位置留下过期内容。"""
+        editor = self._editor
+        if editor is not None:
+            if editor.rect().contains(editor.mapFromGlobal(QCursor.pos())):
+                self._refresh()
+            else:
+                self._stop()
+
+    def _refresh(self) -> None:
+        editor = self._editor
+        if editor is None or self._delay.isActive():
+            return
+        if not editor.isVisible() or not editor.text():
+            self.hide()
+            return
+        row = editor.parentWidget()
+        panel = self.parentWidget()
+        pos = row.mapTo(panel, QPoint())
+        above = pos.y() - TOOLTIP_EDGE_GAP_PX
+        below = panel.height() - pos.y() - row.height() - TOOLTIP_EDGE_GAP_PX
+        self.setFixedWidth(row.width())
+        self.setPlainText(editor.text())
+        self.show()
+        self.raise_()
+        # 使用实际排版高度，包含中英文、连续 HEX 和 emoji 的自动换行。
+        height = ceil(self.document().size().height()) + self.height() - self.viewport().height()
+        height = min(height, max(above, below))
+        y = above - height if above >= below else panel.height() - below
+        self.setGeometry(pos.x(), y, row.width(), height)
+        self._follow_cursor()
+
+    def _follow_cursor(self) -> None:
+        # 超长命令超过单侧可用空间时，始终露出正在编辑的部分。
+        if self.isVisible() and self._editor is not None:
+            cursor = self.textCursor()
+            cursor.setPosition(min(self._editor.cursorPosition(), self.document().characterCount() - 1))
+            self.setTextCursor(cursor)
+            self.ensureCursorVisible()
+
+
+class _CommandInput(QLineEdit):
+    has_note = False
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        if self.has_note:
+            x = self.width() - 2
+            painter = QPainter(self)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(THEME_COLORS[config.theme]["command_note_corner"]))
+            painter.drawPolygon(QPolygon([QPoint(x - 10, 1), QPoint(x, 1), QPoint(x, 11)]))
+
+
+class _CommandNote(QTextEdit):
+    """按需创建的行内注释。编号和正文分开，换行后与正文对齐。"""
+
+    def __init__(self, layout: QVBoxLayout, number: str) -> None:
+        super().__init__()
+        self.setObjectName("extCmdNote")
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setAcceptRichText(False)
+        self.setTabChangesFocus(True)
+        self.setFont(get_display_font(EXT_CMD_FONT_SIZE_PT))
+        self.setPlaceholderText("输入注释，自动保存")
+        self.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.document().setDocumentMargin(3)
+        self.document().documentLayout().documentSizeChanged.connect(self._fit_height)
+        self.number = QLabel(f"[{number}]")
+        self.number.setObjectName("extCmdNumber")
+        self.number.setFont(self.font())
+        self.number.setContentsMargins(3, 4, 0, 0)
+        line = QHBoxLayout()
+        line.setSpacing(2)
+        line.addWidget(self.number, alignment=Qt.AlignmentFlag.AlignTop)
+        line.addWidget(self, stretch=1)
+        layout.insertLayout(0, line)
+        self.finish()
+
+    def _fit_height(self, size) -> None:
+        self.setFixedHeight(ceil(size.height()) + 2 * self.frameWidth())
+
+    def text(self) -> str:
+        return self.toPlainText().strip()
+
+    def refresh(self) -> None:
+        visible = not self.isReadOnly() or bool(self.text())
+        self.number.setVisible(visible)
+        self.setVisible(visible)
+
+    def edit(self) -> None:
+        self.setReadOnly(False)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, False)
+        self.refresh()
+        self.setFocus()
+        self.moveCursor(QTextCursor.MoveOperation.End)
+
+    def finish(self) -> None:
+        self.setReadOnly(True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        if self.toPlainText() != self.text():
+            with QSignalBlocker(self):
+                self.setPlainText(self.text())
+        self.refresh()
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and not (
+            event.modifiers() & Qt.KeyboardModifier.ShiftModifier
+        ):
+            self.clearFocus()
+            return
+        super().keyPressEvent(event)
+
+    def focusOutEvent(self, event) -> None:
+        super().focusOutEvent(event)
+        if event.reason() != Qt.FocusReason.PopupFocusReason:
+            self.finish()
 
 
 class DraggableSendButton(QPushButton):
@@ -82,14 +256,15 @@ class DraggableSendButton(QPushButton):
 class ExtCmdPanel(QWidget):
     MAX_CONFIGS = EXT_CMD_MAX_CONFIGS
     MAX_ROWS = EXT_CMD_MAX_ROWS
-    SAVE_DEBOUNCE_MS = UI_DEBOUNCE_INTERVAL_MS
+    SAVE_INTERVAL_MS = 60
 
     send_requested = Signal(bytes, bool)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
-        self._cmd_dir = get_config_dir() / "cmd"
-        self._cmd_dir.mkdir(parents=True, exist_ok=True)
+        self._store = CommandStore(get_config_dir() / "cmd")
+        self._snapshot: list[dict] = []
+        self._sync_pending = False
         self._loaded = False
         self._loading = False
         self._pending_items: list[dict] = []
@@ -104,7 +279,6 @@ class ExtCmdPanel(QWidget):
         self._drag_line: QFrame | None = None
         self._save_timer = QTimer(self)
         self._save_timer.setSingleShot(True)
-        self._save_timer.setInterval(self.SAVE_DEBOUNCE_MS)
         self._save_timer.timeout.connect(self._do_save_config)
         self._ghost_refresh_timer = QTimer(self)
         self._ghost_refresh_timer.setSingleShot(True)
@@ -113,15 +287,18 @@ class ExtCmdPanel(QWidget):
         self._load_timer.setSingleShot(True)
         self._load_timer.timeout.connect(self._load_next_row)
         self._build_ui()
+        self._preview = _CommandPreview(self)
+        self._scroll.verticalScrollBar().valueChanged.connect(self._preview.reposition)
+        self._rows_container.installEventFilter(self._preview)
 
     def ensure_loaded(self) -> None:
         if self._loaded or self._loading:
             return
-        self._loading = True
-        self._load_index()
+        self._update_index()
 
     def _set_loading_ui(self, loading: bool) -> None:
         """加载期间锁定配置操作，避免半成品状态被用户修改。"""
+        self._rows_container.setEnabled(not loading)
         self._cfg_combo.setEnabled(not loading)
         if loading:
             self._cfg_add_btn.setEnabled(False)
@@ -168,6 +345,8 @@ class ExtCmdPanel(QWidget):
 
         # 命令行滚动区
         self._scroll = QScrollArea()
+        # 和数字按钮一样，不在鼠标按下时抢走行内注释的焦点。
+        self._scroll.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self._scroll.setWidgetResizable(True)
         self._scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
         self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -197,61 +376,67 @@ class ExtCmdPanel(QWidget):
 
         outer.addWidget(frame)
 
-    # ---------- 索引加载 ----------
-    def _load_index(self) -> None:
-        idx_path = self._cmd_dir / "index.json"
-        stored_current_id = 0
-        index_needs_save = not idx_path.exists()
-        if idx_path.exists():
-            try:
-                with open(idx_path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                if not isinstance(data, dict) or not isinstance(data.get("files", []), list):
-                    raise ValueError("invalid command index")
-                self._configs = data.get("files", [])
-                stored_current_id = data.get("current", 0)
-                for c in self._configs:
-                    if not isinstance(c, dict):
-                        raise ValueError("invalid command config")
-                    if "id" not in c:
-                        c["id"] = 1
-                        index_needs_save = True
-                    if "note" not in c:
-                        c["note"] = ""
-                        index_needs_save = True
-            except (json.JSONDecodeError, OSError, ValueError):
-                self._configs = []
-                index_needs_save = True
+    # ---------- 索引与窗口间同步 ----------
+    @property
+    def _current_id(self) -> int:
+        return self._configs[self._current_idx]["id"]
+
+    def _update_index(self, **changes) -> bool:
+        try:
+            index = self._store.update_index(**changes)
+            # 备注不影响当前窗口的选择。
+            cid = self._current_id if "rename" in changes else index["current"]
+            self._apply_index(index, cid)
+            return True
+        except (OSError, ValueError):
+            diagnostics.event(logging.WARNING, "扩展命令索引保存失败", key="cmd.index", exc_info=True)
+            if "rename" not in changes:
+                self._refresh_combo()
+            return False
+
+    def sync_from_disk(self) -> bool | None:
+        """只读刷新。未展开过的面板首次打开时直接加载最新数据。"""
         if not self._configs:
-            self._configs = [{"id": 1, "note": ""}]
-            stored_current_id = 1
-            self._write_config_file(1, [])
-            index_needs_save = True
-        # 按 stored_current_id 定位当前配置
-        found_idx = -1
-        if stored_current_id > 0:
-            for i, c in enumerate(self._configs):
-                if c["id"] == stored_current_id:
-                    found_idx = i
-                    break
-        self._current_idx = found_idx if found_idx >= 0 else 0
-        if stored_current_id != self._configs[self._current_idx]["id"]:
-            index_needs_save = True
-        self._refresh_combo()
-        if index_needs_save:
-            self._save_index()
-        self._begin_async_config_load(self._current_idx)
+            return
+        if self._loading or self._drag_source_row is not None:
+            self._sync_pending = True
+            return
+        try:
+            self._apply_index(self._store.read_index(), self._current_id)
+        except (OSError, ValueError):
+            diagnostics.event(logging.WARNING, "扩展命令同步失败", key="cmd.sync", exc_info=True)
+            return False
 
-    def _save_index(self) -> None:
-        idx_path = self._cmd_dir / "index.json"
-        current_id = self._configs[self._current_idx]["id"]
-        data = {"current": current_id, "files": self._configs}
-        self._cmd_dir.mkdir(parents=True, exist_ok=True)
-        with open(idx_path, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+    def _resume_sync(self) -> None:
+        if self._sync_pending:
+            self._sync_pending = False
+            QTimer.singleShot(0, self.sync_from_disk)
 
-    # ---------- 配置切换 ----------
-    def _refresh_combo(self) -> None:
+    def _apply_index(self, index: dict, cid: int) -> None:
+        files = index["files"]
+        pos = next((i for i, item in enumerate(files) if item["id"] == cid),
+                   min(self._current_idx, len(files) - 1))
+        switched = not self._configs or self._current_id != files[pos]["id"]
+        # 先取得完整快照再切换，读取失败时保留本窗口原有的选择和命令。
+        if switched:
+            items = self._store.read_rows(files[pos]["id"])
+        if switched or files != self._configs:
+            self._configs = files
+            self._current_idx = pos
+            self._refresh_combo(keep_draft=not switched)
+        if switched:
+            self._save_timer.stop()
+            self._begin_async_config_load(items)
+        elif not self._save_timer.isActive() and self._loaded:
+            # 未提交的本地输入在保存时与磁盘数据合并，不在此处覆盖。
+            items = self._store.read_rows(self._current_id)
+            if items != self._snapshot:
+                self._apply_rows(items)
+
+    def _refresh_combo(self, keep_draft: bool = False) -> None:
+        edit = self._cfg_combo.lineEdit()
+        draft = edit.text() if keep_draft and edit.isModified() else None
+        cursor = edit.cursorPosition()
         self._cfg_combo.blockSignals(True)
         self._cfg_combo.clear()
         for c in self._configs:
@@ -259,30 +444,29 @@ class ExtCmdPanel(QWidget):
             self._cfg_combo.addItem(label)
         if 0 <= self._current_idx < len(self._configs):
             self._cfg_combo.setCurrentIndex(self._current_idx)
+        if draft is not None:
+            edit.setText(draft)
+            edit.setModified(True)
+            edit.setCursorPosition(cursor)
         self._cfg_combo.blockSignals(False)
         self._update_cfg_buttons()
 
     def _on_combo_changed(self, index: int) -> None:
-        if index < 0 or index >= len(self._configs):
-            return
-        if index == self._current_idx:
-            return
-        self._switch_config(index)
+        if 0 <= index < len(self._configs) and index != self._current_idx:
+            cid = self._configs[index]["id"]
+            if self.flush_pending():
+                self._update_index(select=cid)
+            else:
+                self._refresh_combo()
 
-    def _switch_config(self, combo_idx: int) -> None:
-        if self._save_timer.isActive():
-            self._save_timer.stop()
-            self._do_save_config()
-        self._current_idx = combo_idx
-        self._load_config(combo_idx)
-        self._save_index()
-
-    def _on_combo_edit_finished(self) -> None:
-        if 0 <= self._current_idx < len(self._configs):
-            text = self._cfg_combo.lineEdit().text().strip()
-            self._configs[self._current_idx]["note"] = text
-            self._save_index()
-            self._refresh_combo()
+    def _on_combo_edit_finished(self) -> bool:
+        edit = self._cfg_combo.lineEdit()
+        if self._configs and not self._loading and edit.isModified():
+            edit.setModified(False)
+            if not self._update_index(rename=(self._current_id, edit.text().strip())):
+                edit.setModified(True)
+                return False
+        return True
 
     def _update_cfg_buttons(self) -> None:
         self._cfg_add_btn.setEnabled(len(self._configs) < self.MAX_CONFIGS)
@@ -295,49 +479,20 @@ class ExtCmdPanel(QWidget):
 
     # ---------- 配置增删 ----------
     def _add_config(self) -> None:
-        if len(self._configs) >= self.MAX_CONFIGS:
-            return
-        max_id = max((c["id"] for c in self._configs), default=0)
-        new_id = max_id + 1
-        self._configs.append({"id": new_id, "note": ""})
-        self._save_index()
-        self._do_save_config()
-        self._current_idx = len(self._configs) - 1
-        self._load_config(self._current_idx)
-        self._refresh_combo()
+        if len(self._configs) < self.MAX_CONFIGS and self.flush_pending():
+            self._update_index(add=True)
 
     def _del_config(self) -> None:
-        # 仅剩一个配置 → 删除文件，恢复默认 id=1
-        if len(self._configs) <= 1:
-            cid = self._configs[self._current_idx]["id"]
-            cfg_path = self._cmd_dir / f"cmd_{cid}.json"
-            try:
-                cfg_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            self._configs = [{"id": 1, "note": ""}]
-            self._current_idx = 0
-            self._save_index()
-            self._write_config_file(1, [])
-            self._load_config(0)
-            self._refresh_combo()
-            return
-        cid = self._configs[self._current_idx]["id"]
-        cfg_path = self._cmd_dir / f"cmd_{cid}.json"
-        try:
-            cfg_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        del self._configs[self._current_idx]
-        if self._current_idx >= len(self._configs):
-            self._current_idx = len(self._configs) - 1
-        self._save_index()
-        self._load_config(self._current_idx)
-        self._refresh_combo()
+        if self._configs:
+            cid = self._current_id
+            if self.flush_pending():
+                self._update_index(remove=cid)
 
     # ---------- 命令行加载/保存 ----------
     def _recycle_row(self, row: dict) -> None:
         """从布局剥离并留给下一次配置切换复用。"""
+        if row["note"] is not None:
+            row["note"].finish()
         row["row_widget"].hide()
         self._rows_layout.removeWidget(row["row_widget"])
         row["row_widget"].setParent(self)
@@ -348,21 +503,8 @@ class ExtCmdPanel(QWidget):
             self._recycle_row(row)
         self._rows.clear()
 
-    def _read_config_items(self, config_idx: int) -> list[dict]:
-        cid = self._configs[config_idx]["id"]
-        cfg_path = self._cmd_dir / f"cmd_{cid}.json"
-        if not cfg_path.exists():
-            return []
-        try:
-            with open(cfg_path, "r", encoding="utf-8") as f:
-                loaded = json.load(f)
-        except (json.JSONDecodeError, OSError):
-            return []
-        if not isinstance(loaded, list):
-            return []
-        return [item for item in loaded if isinstance(item, dict)]
-
     def _finish_config_load(self) -> None:
+        self._resume_sync()
         self._renumber()
         self._update_add_row_btn()
         self._update_del_buttons()
@@ -371,10 +513,11 @@ class ExtCmdPanel(QWidget):
         if self._display_font is not None:
             self.set_display_font(*self._display_font)
 
-    def _begin_async_config_load(self, config_idx: int) -> None:
+    def _begin_async_config_load(self, items: list[dict]) -> None:
         self._load_timer.stop()
         self._clear_rows()
-        self._pending_items = self._read_config_items(config_idx)
+        self._snapshot = items
+        self._pending_items = items
         self._pending_item_index = 0
         self._loaded = False
         self._loading = True
@@ -397,11 +540,7 @@ class ExtCmdPanel(QWidget):
         self._rows_container.setUpdatesEnabled(False)
         try:
             item = self._pending_items[self._pending_item_index]
-            self._add_row_widget(
-                text=item.get("text", ""),
-                hex_checked=item.get("hex", False),
-                crlf_checked=item.get("crlf", True),
-            )
+            self._add_row_widget(item)
             self._pending_item_index += 1
         finally:
             self._rows_container.setUpdatesEnabled(True)
@@ -421,31 +560,74 @@ class ExtCmdPanel(QWidget):
         self._set_loading_ui(False)
         self._finish_config_load()
 
-    def _load_config(self, config_idx: int) -> None:
-        """切换配置时逐行异步加载，避免一次性创建全部控件。"""
-        self._begin_async_config_load(config_idx)
+    def flush_pending(self) -> bool:
+        """在切换配置或关闭窗口前提交防抖期间的编辑。"""
+        if not self._on_combo_edit_finished():
+            return False
+        if self._save_timer.isActive():
+            self._save_timer.stop()
+            return self._do_save_config()
+        return True
 
-    def _do_save_config(self) -> None:
-        if self._current_idx < 0 or self._current_idx >= len(self._configs):
-            return
-        cid = self._configs[self._current_idx]["id"]
-        data = []
-        for row in self._rows:
-            data.append({
-                "text": row["input"].text(),
-                "hex": row["hex_btn"].isChecked(),
-                "crlf": row["crlf_btn"].isChecked(),
-            })
-        self._write_config_file(cid, data)
-
-    def _write_config_file(self, config_id: int, data: list[dict]) -> None:
-        cfg_path = self._cmd_dir / f"cmd_{config_id}.json"
-        self._cmd_dir.mkdir(parents=True, exist_ok=True)
-        with open(cfg_path, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+    def _do_save_config(self) -> bool:
+        if not self._loaded:
+            return True
+        edited = [
+            {"id": row["id"], "text": row["input"].text(),
+             "note": row["note"].text() if row["note"] is not None else "",
+             "hex": row["hex_btn"].isChecked(), "crlf": row["crlf_btn"].isChecked()}
+            for row in self._rows
+        ]
+        try:
+            items = self._store.save_rows(self._current_id, self._snapshot, edited)
+        except (OSError, ValueError):
+            diagnostics.event(logging.WARNING, "扩展命令保存失败", key="cmd.save", exc_info=True)
+            self._save_timer.start(500)
+            return False
+        if items is None:
+            self.sync_from_disk()
+        elif items == edited:
+            self._snapshot = items
+        elif self._drag_source_row is not None:
+            self._sync_pending = True
+        else:
+            self._apply_rows(items)
+        return True
 
     def _schedule_save(self) -> None:
-        self._save_timer.start()
+        # 持续输入也按固定间隔提交，不等待用户停下。
+        if self._loaded and not self._save_timer.isActive():
+            self._save_timer.start(self.SAVE_INTERVAL_MS)
+
+    def _apply_rows(self, items: list[dict]) -> None:
+        """按行复用控件，其他行的焦点、选区和光标位置不变。"""
+        self._snapshot = items
+        if [row["id"] for row in self._rows] == [item["id"] for item in items]:
+            for row, item in zip(self._rows, items):
+                self._set_row_data(row, item)
+            return
+        by_id = {row["id"]: row for row in self._rows}
+        ordered = []
+        for item in items:
+            row = by_id.pop(item["id"], None)
+            if row is None:
+                self._add_row_widget(item)
+                row = self._rows[-1]
+            else:
+                self._set_row_data(row, item)
+            ordered.append(row)
+        for row in by_id.values():
+            self._recycle_row(row)
+        self._rows = ordered
+        for index, row in enumerate(ordered):
+            widget = row["row_widget"]
+            if self._rows_layout.indexOf(widget) != index:
+                self._rows_layout.removeWidget(widget)
+                self._rows_layout.insertWidget(index, widget)
+        self._renumber()
+        self._update_add_row_btn()
+        self._update_del_buttons()
+        QTimer.singleShot(0, self._preview.reposition)
 
     # ---------- 命令行控件 ----------
     @staticmethod
@@ -509,8 +691,7 @@ class ExtCmdPanel(QWidget):
         self._schedule_save()
 
     def _on_row_hex_toggled(self, row: dict, checked: bool) -> None:
-        if row.get("suppress_hex_transform", False):
-            self._schedule_save()
+        if row["syncing"]:
             return
         text = row["input"].text()
         if checked:
@@ -523,33 +704,51 @@ class ExtCmdPanel(QWidget):
                 self._set_row_text(row, raw.decode(config.tx_encoding, errors="replace"))
         self._schedule_save()
 
-    def _add_row_widget(self, text: str = "", hex_checked: bool = False, crlf_checked: bool = True) -> None:
+    def _ensure_note(self, row: dict) -> _CommandNote:
+        if row["note"] is None:
+            note = _CommandNote(row["row_widget"].layout(), row["send_btn"].text())
+            note.textChanged.connect(lambda: self._on_note_changed(row))
+            row["note"] = note
+        return row["note"]
+
+    def _edit_note(self, row: dict) -> None:
+        note = self._ensure_note(row)
+        note.edit()
+        QTimer.singleShot(0, lambda: self._scroll.ensureWidgetVisible(note, 0, 4))
+
+    def _on_note_changed(self, row: dict) -> None:
+        note = row["note"]
+        note.refresh()
+        row["input"].has_note = bool(note.text())
+        row["input"].update()
+        if not row["syncing"]:
+            self._schedule_save()
+
+    def _set_row_data(self, row: dict, item: dict) -> None:
+        row["syncing"] = True
+        row["id"] = item["id"]
+        if row["input"].text() != item["text"]:
+            row["input"].setText(item["text"])
+        row["hex_btn"].setChecked(item["hex"])
+        row["crlf_btn"].setChecked(item["crlf"])
+        text = item.get("note", "").strip()
+        if text or row["note"] is not None:
+            note = self._ensure_note(row)
+            if note.text() != text:
+                note.setPlainText(text)
+        row["syncing"] = False
+
+    def _add_row_widget(self, item: dict | None = None) -> None:
+        if item is None:
+            item = {"id": uuid4().hex, "text": "", "hex": False, "crlf": True}
         if self._row_pool:
             row_data = self._row_pool.pop()
-            inp = row_data["input"]
-            hex_btn = row_data["hex_btn"]
-            crlf_btn = row_data["crlf_btn"]
-            inp.blockSignals(True)
-            hex_btn.blockSignals(True)
-            crlf_btn.blockSignals(True)
-            inp.setText(text)
-            hex_btn.setChecked(hex_checked)
-            crlf_btn.setChecked(crlf_checked)
-            inp.blockSignals(False)
-            hex_btn.blockSignals(False)
-            crlf_btn.blockSignals(False)
-            hex_btn._refresh_style()
-            crlf_btn._refresh_style()
-            # Qt 在屏蔽信号期间恢复文本时，可能不会刷新 QLineEdit 的清空按钮可见状态。
-            inp.setClearButtonEnabled(False)
-            inp.setClearButtonEnabled(True)
-            row_data["syncing"] = False
-            row_data["suppress_hex_transform"] = False
             row_data["drag_overlay"].hide()
-            row_data["ghost_lbl"].hide()
-            self._update_row_crlf_tooltip(row_data)
         else:
-            row_data = self._create_row_widget(text, hex_checked, crlf_checked)
+            row_data = self._create_row_widget(item["text"], item["hex"], item["crlf"])
+        self._set_row_data(row_data, item)
+        if self._display_font is not None:
+            row_data["input"].setFont(self._cfg_combo.font())
 
         insert_idx = self._rows_layout.indexOf(self._add_row_btn)
         self._rows_layout.insertWidget(insert_idx, row_data["row_widget"])
@@ -563,12 +762,18 @@ class ExtCmdPanel(QWidget):
     def _create_row_widget(self, text: str, hex_checked: bool, crlf_checked: bool) -> dict:
         row_widget = QWidget()
         row_widget.setObjectName("extCmdRow")
-        row_layout = QHBoxLayout(row_widget)
+        row_widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        stack = QVBoxLayout(row_widget)
+        stack.setContentsMargins(0, 0, 0, 0)
+        stack.setSpacing(0)
+        row_layout = QHBoxLayout()
+        stack.addLayout(row_layout)
         row_layout.setContentsMargins(0, 0, 0, 0)
         row_layout.setSpacing(3)
 
-        inp = QLineEdit()
+        inp = _CommandInput()
         inp.setObjectName("extCmdInput")
+        inp.installEventFilter(self._preview)
         inp.setFrame(False)
         inp.setFixedHeight(EXT_CMD_ROW_HEIGHT)
         inp.setClearButtonEnabled(True)
@@ -576,6 +781,9 @@ class ExtCmdPanel(QWidget):
         row_layout.addWidget(inp, stretch=1)
 
         send_btn = DraggableSendButton("0")
+        # 右键按下时先保留旧注释的焦点，防止空注释提前收起，让光标下的行发生变化。
+        send_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        send_btn.setToolTip("左键发送，右键编辑注释，拖动排序")
         send_btn.setFixedSize(EXT_CMD_ROW_HEIGHT, EXT_CMD_ROW_HEIGHT)
         row_layout.addWidget(send_btn)
 
@@ -596,15 +804,18 @@ class ExtCmdPanel(QWidget):
 
         row_data = {
             "input": inp,
+            "note": None,
             "hex_btn": hex_btn,
             "crlf_btn": crlf_btn,
             "send_btn": send_btn,
             "del_btn": del_btn,
             "row_widget": row_widget,
             "syncing": False,
-            "suppress_hex_transform": False,
         }
         send_btn.clicked.connect(lambda _checked=False, r=row_data: self._on_send_row(r))
+        # 等系统发出上下文菜单事件再展开，避免右键释放时触发新编辑框的粘贴菜单。
+        send_btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        send_btn.customContextMenuRequested.connect(lambda _pos: self._edit_note(row_data))
 
         drag_overlay = QFrame(row_widget)
         drag_overlay.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
@@ -629,9 +840,7 @@ class ExtCmdPanel(QWidget):
         crlf_btn.toggled.connect(lambda _checked, r=row_data: self._update_row_crlf_ghost(r))
         self._update_row_crlf_tooltip(row_data)
 
-        # 连接信号更新样式和保存
-        hex_btn.toggled.connect(lambda: self._schedule_save())
-        crlf_btn.toggled.connect(lambda: self._schedule_save())
+        crlf_btn.toggled.connect(lambda _checked, r=row_data: not r["syncing"] and self._schedule_save())
         return row_data
 
     def _refresh_row_crlf_ghosts(self) -> None:
@@ -728,10 +937,13 @@ class ExtCmdPanel(QWidget):
         self._drag_source_row = None
         self._drag_target_slot = None
         self._drag_line.hide()
+        self._resume_sync()
 
     def _renumber(self) -> None:
         for i, row in enumerate(self._rows):
             row["send_btn"].setText(str(i + 1))
+            if row["note"] is not None:
+                row["note"].number.setText(f"[{i + 1}]")
 
     def _update_del_buttons(self) -> None:
         enabled = len(self._rows) > 0
@@ -859,6 +1071,7 @@ class ExtCmdPanel(QWidget):
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         QTimer.singleShot(0, self._update_all_row_ghosts)
+        QTimer.singleShot(0, self._preview.reposition)
 
     def _update_all_row_ghosts(self) -> None:
         for row in self._rows:

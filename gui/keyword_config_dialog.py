@@ -4,11 +4,11 @@ from __future__ import annotations
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor, QTextFormat
 from PySide6.QtWidgets import (
-    QDialog, QFrame, QGroupBox, QHBoxLayout, QLabel, QLayout, QPushButton,
+    QApplication, QDialog, QFrame, QGroupBox, QHBoxLayout, QLabel, QLayout, QMessageBox, QPushButton,
     QScrollArea, QSizePolicy, QTextEdit, QVBoxLayout, QWidget,
 )
 
-from config.app_config import RxColorHighlight, config
+from config.app_config import RxColorHighlight, config, rx_color_hilight
 from config.defaults import RX_COLOR_DEFAULT_GROUP_COUNT
 from config.layout import (
     COLOR_SWATCH_BORDER_PX, COLOR_SWATCH_HOVER_BORDER_PX,
@@ -232,9 +232,41 @@ class KeywordConfigDialog(ThemedDialog):
         self.content_layout.addLayout(row)
 
         initial = groups or [RxColorHighlight.default_group(i) for i in range(RX_COLOR_DEFAULT_GROUP_COUNT)]
-        for group in initial:
+        self._load_groups(initial)
+
+    def _load_groups(self, groups: list[dict]) -> None:
+        self._original = groups
+        for group in self._groups:
+            self._group_layout.removeWidget(group)
+            group.hide()
+            group.deleteLater()
+        self._groups.clear()
+        for group in groups:
             self._append_group(group)
         self._update_buttons()
+
+    def refresh_saved_groups(self) -> None:
+        # 只刷新未改动的窗口。子编辑器或选色器打开时，父窗口中的组仍被引用。
+        if QApplication.activeModalWidget() is self and self.groups() == self._original:
+            self._load_groups(rx_color_hilight.items)
+
+    def accept(self) -> None:
+        groups = self.groups()
+        try:
+            if groups != self._original and not rx_color_hilight.save(groups, expected=self._original):
+                answer = QMessageBox.question(
+                    self, "关键字配置已更新",
+                    "其他窗口已修改关键字配置。要用当前草稿覆盖最新的全部分组吗？",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if answer != QMessageBox.StandardButton.Yes:
+                    return
+                rx_color_hilight.save(groups)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "关键字配置保存失败", str(exc))
+            return
+        super().accept()
 
     def _append_group(self, data: dict) -> None:
         group = _KeywordGroup(data, self)

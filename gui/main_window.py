@@ -37,7 +37,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from config.app_config import config, rx_color_hilight, get_config_dir, get_runtime_root_dir
+from config.app_config import config, rx_color_hilight, get_config_dir, get_runtime_root_dir, watch_shared_data
 from config.runtime import (
     ANIMATION_ENABLED,
     AUTO_RECONNECT_INTERVAL_MS,
@@ -284,6 +284,9 @@ class MainWindow(QMainWindow):
         self._splitter.splitterMoved.connect(self._on_splitter_moved)
         self._splitter.installEventFilter(self)
         self._connect_signals()
+        rx_color_hilight.changed.connect(self._refresh_keywords)
+        self._refresh_keywords()
+        self._data_sync = watch_shared_data(self, self.ext_cmd_panel.sync_from_disk)
         self._sync_auto_save_status_text(False)
         # 恢复上次扩展命令启用状态
         self._restore_ext_cmd_enabled = bool(config.get("ext_cmd_enabled", False))
@@ -915,7 +918,7 @@ class MainWindow(QMainWindow):
         )
         inherit_ext_cmd = (
             terminal_panel._ext_cmd_btn.isChecked()
-            if src_mode == "terminal"
+            if self._body_stack.currentWidget() is terminal_panel
             else self.receive_panel.ext_cmd_btn.isChecked()
         )
         config.serial_mode = mode
@@ -1404,7 +1407,22 @@ class MainWindow(QMainWindow):
         try:
             self._set_keep_awake(False)
             self.send_panel.stop_timer()
-            self.receive_panel._flush_history_save()
+            if not self._reset_defaults:
+                self.receive_panel._flush_history_save()
+                self.config_panel.flush_pending_note()
+                if not self.ext_cmd_panel.flush_pending():
+                    answer = QMessageBox.warning(
+                        self, "保存失败", "扩展命令未能保存。要放弃未保存的修改并关闭窗口吗？",
+                        QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
+                        QMessageBox.StandardButton.Cancel,
+                    )
+                    if answer != QMessageBox.StandardButton.Discard:
+                        if self._update_dialog:
+                            self._update_dialog.installing = False
+                        self._closing = False
+                        self._rx_drain_timer.start()
+                        event.ignore()
+                        return
         except Exception as e:
             diagnostics.event(logging.ERROR, "关闭清理异常", exc_info=True)
             QMessageBox.warning(self, "关闭异常", str(e))
@@ -1418,12 +1436,14 @@ class MainWindow(QMainWindow):
             if not self._restart_after_reset:
                 super().closeEvent(event)
                 return
+            self._data_sync.stop()
             diagnostics.shutdown()
             try:
                 gen_dir = get_config_dir()
                 if gen_dir.exists():
                     shutil.rmtree(gen_dir)
             except OSError as exc:
+                self._data_sync = watch_shared_data(self, self.ext_cmd_panel.sync_from_disk)
                 diagnostics.initialize(get_config_dir() / "diagnostics")
                 diagnostics.event(logging.ERROR, "恢复默认失败", exc_info=True)
                 self._reset_defaults = False
@@ -1559,15 +1579,13 @@ class MainWindow(QMainWindow):
         self._sync_tx_encoding_menu_marker(encoding)
 
     def _on_rx_color_hilight(self) -> None:
-        """编辑关键词分组，确认后才保存并刷新接收区。"""
-        original = rx_color_hilight.items
-        dlg = KeywordConfigDialog(self, original)
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            groups = dlg.groups()
-            if groups != original:
-                rx_color_hilight.save(groups)
-                self.receive_panel.set_rx_color_hilights(rx_color_hilight.items)
+        dlg = KeywordConfigDialog(self, rx_color_hilight.items)
+        rx_color_hilight.changed.connect(dlg.refresh_saved_groups)
+        dlg.exec()
         dlg.deleteLater()
+
+    def _refresh_keywords(self) -> None:
+        self.receive_panel.set_rx_color_hilights(rx_color_hilight.items)
 
     def _on_encoding_menu_sync(self, encoding: str) -> None:
         """接收区编码变化后同步菜单勾选。"""

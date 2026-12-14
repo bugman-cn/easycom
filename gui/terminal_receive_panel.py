@@ -57,7 +57,7 @@ from config.runtime import (
 from config.theme import THEME_COLORS
 from config.ui import DEFAULT_DISPLAY_FONT_SIZE_PT, EMOJI_BUTTON_TEXTS
 from gui.emoji_button import EmojiButton
-from gui.document_search import DocumentSearch
+from gui.document_search import DocumentSearch, sync_search_history
 from gui.line_number_gutter import LineNumberGutter
 from gui.rounded_scroll_bar import RoundedScrollBar, configure_combo_popup
 from gui.selection_counter import SelectionCounter
@@ -401,7 +401,8 @@ class TerminalReceivePanel(QWidget):
         sr.addWidget(self._search_count_lbl)
         sr.setStretchFactor(self._search_combo, 4)
         sw.addWidget(row)
-        self._load_search_history()
+        search_history.changed.connect(self.refresh_search_history)
+        self.refresh_search_history()
 
     def _toggle_search_bar(self, visible: bool) -> None:
         if not visible and hasattr(self, "_search"):
@@ -536,42 +537,14 @@ class TerminalReceivePanel(QWidget):
         text = self._search_input.text().strip()
         if not text:
             return
-        if self._upsert_search_history(text):
-            self._refresh_search_combo_items()
-            self._save_search_history()
+        self._hist_nav_index = -1
+        search_history.add(text)
 
-    def _load_search_history(self) -> None:
+    def refresh_search_history(self) -> None:
         search_history.load_into(self._search_history)
-        self._refresh_search_combo_items()
-
-    def _save_search_history(self) -> None:
-        search_history.save(self._search_history)
-
-    def _upsert_search_history(self, text: str) -> bool:
-        s = text.strip()
-        if not s:
-            return False
-        old = list(self._search_history)
-        hist = [h for h in self._search_history if h != s]
-        hist.insert(0, s)
-        self._search_history = hist[:32]
-        return self._search_history != old
-
-    def _refresh_search_combo_items(self) -> None:
-        current = self._search_input.text()
-        self._syncing_search_text = True
-        input_blocked = self._search_input.blockSignals(True)
-        self._search_combo.blockSignals(True)
-        try:
-            self._search_combo.clear()
-            if self._search_history:
-                self._search_combo.addItems(self._search_history)
-            self._search_combo.setCurrentIndex(-1)
-            self._search_combo.setEditText(current)
-        finally:
-            self._search_combo.blockSignals(False)
-            self._search_input.blockSignals(input_blocked)
-            self._syncing_search_text = False
+        self._hist_nav_index = sync_search_history(
+            self._search_combo, self._search_history, self._hist_nav_index
+        )
 
     def _set_search_text(self, text: str) -> None:
         self._syncing_search_text = True
@@ -622,9 +595,7 @@ class TerminalReceivePanel(QWidget):
         self._highlight_terminal_search()
 
     def _clear_search_history(self) -> None:
-        self._search_history.clear()
-        self._refresh_search_combo_items()
-        self._save_search_history()
+        search_history.clear()
         self._search_extras = []
         self._search_matches = []
         self._reset_search_nav_state()

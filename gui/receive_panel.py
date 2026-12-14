@@ -66,7 +66,7 @@ from utils.diagnostics import event as diagnostic_event
 from config.app_config import config, search_history
 from gui.color_picker import ColorPickerDialog
 from gui.emoji_button import EmojiButton
-from gui.document_search import DocumentSearch
+from gui.document_search import DocumentSearch, sync_search_history
 from gui.keyword_highlighter import KeywordHighlighter, RX_TEXT_KIND, RX_PLAIN, RX_ANSI, RX_TIMESTAMP
 from gui.line_number_gutter import LineNumberGutter
 from gui.rounded_scroll_bar import RoundedScrollBar, configure_combo_popup
@@ -272,7 +272,7 @@ class ReceivePanel(QWidget):
         self._search_input.installEventFilter(self)
         self._search_input.textChanged.connect(self._on_search_text_changed)
         self._search_input.returnPressed.connect(self._commit_search_history)
-        self._search_input.editingFinished.connect(self._commit_search_history)
+        self._search_input.editingFinished.connect(self._flush_history_save)
         self._search_combo.activated.connect(lambda _: self._commit_search_history())
         search_row.addWidget(self._search_combo)
 
@@ -312,7 +312,8 @@ class ReceivePanel(QWidget):
         # 输入框获取大部分额外空间，app.* 与计数标签适度靠右
         search_row.setStretchFactor(self._search_combo, 4)
         self.search_wrap.setVisible(False)
-        self._load_search_history()
+        search_history.changed.connect(self.refresh_search_history)
+        self.refresh_search_history()
 
         # 接收区主体：左侧文本+检索，右侧控制列
         body_row = QHBoxLayout()
@@ -686,15 +687,14 @@ class ReceivePanel(QWidget):
         self._reset_search_nav_state()
         self._search_refresh_timer.start()
 
-    def _load_search_history(self) -> None:
+    def refresh_search_history(self) -> None:
         search_history.load_into(self._search_history)
-        self._refresh_search_combo_items()
-
-    def _save_search_history(self) -> None:
-        search_history.save(self._search_history)
+        self._history_nav_index = sync_search_history(
+            self._search_combo, self._search_history, self._history_nav_index
+        )
 
     def _clear_search_history(self) -> None:
-        self._search_history.clear()
+        search_history.clear()
         self._history_nav_index = -1
         self._history_draft = ""
         self._history_dirty = False
@@ -702,60 +702,25 @@ class ReceivePanel(QWidget):
         self._search_matches = []
         self._reset_search_nav_state()
         self._update_search_count_label(0)
-        self._refresh_search_combo_items()
-        self._save_search_history()
         self._search_input.clear()  # ponytail: 同步清空检索输入框文本
 
     def _flush_history_save(self) -> None:
         if not self._history_dirty:
             return
         self._history_dirty = False
-        text = self._history_draft
-        if text:
-            self._upsert_search_history(text)
-            self._refresh_search_combo_items(keep_popup=self._search_combo.view().isVisible())
-        self._save_search_history()
-
-    def _refresh_search_combo_items(self, keep_popup: bool = False) -> None:
-        current = self._search_input.text()
-        popup_visible = keep_popup and self._search_combo.view().isVisible()
-        self._syncing_search_text = True
-        input_blocked = self._search_input.blockSignals(True)
-        try:
-            self._search_combo.blockSignals(True)
-            self._search_combo.clear()
-            if self._search_history:
-                self._search_combo.addItems(self._search_history)
-            self._search_combo.setCurrentIndex(-1)
-            self._search_combo.setEditText(current)
-        finally:
-            self._search_combo.blockSignals(False)
-            self._search_input.blockSignals(input_blocked)
-            self._syncing_search_text = False
-        if popup_visible:
-            self._search_combo.showPopup()
-
-    def _upsert_search_history(self, text: str) -> bool:
-        s = text.strip()
-        if not s:
-            return False
-        old = list(self._search_history)
-        hist = [h for h in self._search_history if h != s]
-        hist.insert(0, s)
-        self._search_history = hist[:32]
-        return self._search_history != old
+        self._history_save_timer.stop()
+        if self._history_draft:
+            search_history.add(self._history_draft)
 
     def _commit_search_history(self) -> None:
         text = self._search_input.text().strip()
         if not text:
             return
-        self._upsert_search_history(text)
         self._history_nav_index = -1
         self._history_draft = text
-        self._refresh_search_combo_items(keep_popup=self._search_combo.view().isVisible())
         self._history_dirty = False
         self._history_save_timer.stop()
-        self._save_search_history()
+        search_history.add(text)
 
     def _set_search_text(self, text: str) -> None:
         self._syncing_search_text = True
@@ -992,7 +957,7 @@ class ReceivePanel(QWidget):
                 self._search_anim = None
                 if not visible:
                     wrap.setVisible(False)
-                    self._commit_search_history()
+                    self._flush_history_save()
                     self.view.clearFocus()
                     self.view.setExtraSelections([])
                 wrap.setMaximumHeight(16777215)
@@ -1004,7 +969,7 @@ class ReceivePanel(QWidget):
             wrap.setMaximumHeight(16777215 if visible else 0)
             if not visible:
                 wrap.setVisible(False)
-                self._commit_search_history()
+                self._flush_history_save()
                 self.view.clearFocus()
                 self.view.setExtraSelections([])
             else:

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import sys
 from copy import deepcopy
 from pathlib import Path
@@ -14,6 +15,8 @@ from config.defaults import (
     DEFAULTS, DEFAULT_TS_FORMAT, RX_COLOR_DEFAULT_COLORS, RX_COLOR_DEFAULT_GROUP_COUNT,
 )
 from config.runtime import RX_COLOR_MAX_GROUPS
+from config.shared_data import SharedDataWatcher, SharedJson, atomic_write_json, json_lock
+from utils import diagnostics
 
 # 配置目录与主配置文件
 def get_runtime_root_dir() -> Path:
@@ -58,6 +61,7 @@ class AppConfig:
 
     def __init__(self) -> None:
         self._data: dict[str, Any] = dict(DEFAULTS)
+        self._pending: dict[str, Any] = {}
         self._load()
 
     # ---------- 通用接口 ----------
@@ -65,8 +69,7 @@ class AppConfig:
         return self._data.get(key, default)
 
     def set(self, key: str, value: Any) -> None:
-        self._data[key] = value
-        self._save()
+        self._save({key: value})
 
     # ---------- 便捷属性 ----------
     @property
@@ -260,48 +263,57 @@ class AppConfig:
 
     def save_window_size(self, width: int, height: int) -> None:
         """保存窗口尺寸（像素）。"""
-        self._data["window_width"] = max(320, int(width))
-        self._data["window_height"] = max(240, int(height))
-        self._save()
+        self._save({"window_width": max(320, int(width)), "window_height": max(240, int(height))})
 
     def save_window_state(self, width: int, height: int, maximized: bool) -> None:
         """保存窗口尺寸与最大化状态。"""
-        self._data["window_width"] = max(320, int(width))
-        self._data["window_height"] = max(240, int(height))
-        self._data["window_maximized"] = bool(maximized)
-        self._save()
+        self._save({
+            "window_width": max(320, int(width)), "window_height": max(240, int(height)),
+            "window_maximized": bool(maximized),
+        })
 
     def save_window_maximized(self, maximized: bool) -> None:
         """仅保存最大化状态，不改动已保存的窗口尺寸。"""
-        self._data["window_maximized"] = bool(maximized)
-        self._save()
+        self.set("window_maximized", bool(maximized))
 
     # ---------- 持久化 ----------
-    def _load(self) -> None:
-        loaded_data: dict[str, Any] | None = None
+    @staticmethod
+    def _read() -> dict:
         try:
-            if _APP_CONFIG.exists():
-                with open(_APP_CONFIG, "r", encoding="utf-8") as f:
-                    loaded = json.load(f)
-                    if isinstance(loaded, dict):
-                        loaded_data = dict(loaded)
-                        self._data.update(loaded_data)
-            # 迁移旧版时间戳格式文本到规范写法
-            self._data["ts_format"] = _normalize_ts_format(str(self._data.get("ts_format", DEFAULT_TS_FORMAT)))
-        except Exception:
-            pass  # 文件损坏时静默使用默认值
-        # 补写版本升级新增的默认键到 JSON
-        if loaded_data is None or self._data != loaded_data:
-            self._save()
+            data = json.loads(_APP_CONFIG.read_bytes())
+            return data if isinstance(data, dict) else {}
+        except (FileNotFoundError, ValueError):
+            return {}
 
-    def _save(self) -> None:
-        _CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    def _load(self) -> None:
         try:
-            data = dict(self._data)
-            with open(_APP_CONFIG, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2, ensure_ascii=False)
-        except Exception:
-            pass  # 保存失败不抛异常
+            with json_lock(_APP_CONFIG):
+                loaded = self._read()
+                self._data.update(loaded)
+                self._data["ts_format"] = self.ts_format
+                if loaded != self._data:
+                    atomic_write_json(_APP_CONFIG, self._data)
+        except OSError:
+            # 只读目录或锁暂时不可用时，仍尽量恢复已有偏好。
+            try:
+                self._data.update(self._read())
+            except OSError:
+                pass
+            diagnostics.event(logging.WARNING, "加载应用设置失败", key="app.load")
+
+    def _save(self, changes: dict) -> None:
+        # 只提交本窗口真正改动的键。其他窗口的偏好仅用于下次启动。
+        self._pending.update({k: v for k, v in changes.items() if self._data.get(k) != v})
+        self._data.update(changes)
+        if not self._pending:
+            return
+        try:
+            with json_lock(_APP_CONFIG):
+                latest = self._read()
+                atomic_write_json(_APP_CONFIG, {**DEFAULTS, **latest, **self._pending})
+            self._pending.clear()
+        except OSError:
+            diagnostics.event(logging.WARNING, "保存应用设置失败", key="app.save")
 
 
 # ---------- UART 端口配置历史 ----------------
@@ -316,259 +328,172 @@ def _com_sort_key(port: str) -> int:
     return int(m.group()) if m else 0
 
 
-class UartHistory:
-    """串口配置历史，独立 JSON 文件读写。"""
+class _History(SharedJson):
+    _saved_mtime: int | None = None
+
+    def _save(self, change) -> bool:
+        """change 只返回新列表或字典。写失败时保留本窗口的记录，不打断串口操作。"""
+        try:
+            with json_lock(self.path):
+                latest = self._read()
+                updated = change(latest)
+                modified = updated != latest
+                if modified:
+                    atomic_write_json(self.path, updated)
+                self._saved_mtime = self.path.stat().st_mtime_ns if updated else None
+        except (OSError, ValueError, TypeError):
+            self._saved_mtime = None
+            diagnostics.event(logging.WARNING, f"保存历史失败: {self.path}", key=str(self.path))
+            updated = change(self._data)
+            modified = updated != self._data
+        self._replace(updated)
+        return modified
+
+
+class UartHistory(_History):
+    """串口配置历史。只更新指定端口的已修改字段。"""
 
     def __init__(self) -> None:
-        self._dir = _CONFIG_DIR / "uart-history"
-        self._path = self._dir / "history.json"
-        self._data: dict[str, dict] = {}
-        self._load()
+        super().__init__(_CONFIG_DIR / "uart-history" / "history.json", dict, self._normalize_ports)
 
-    # ---------- 公共接口 ----------
+    @staticmethod
+    def _normalize_ports(data: dict) -> dict:
+        if not isinstance(data, dict):
+            raise ValueError("串口历史必须是对象")
+        return {key: data[key] for key in sorted(data, key=_com_sort_key) if isinstance(data[key], dict)}
+
     def get(self, port: str) -> dict | None:
-        """获取指定端口的已保存配置，无则返回 None。"""
         return self._data.get(port)
 
     def save(self, port: str, cfg: dict) -> None:
-        """保存指定端口的配置参数，LRU 淘汰（最多 64 条）。"""
-        self._data.pop(port, None)
-        self._data[port] = cfg
-        while len(self._data) > _MAX_UART_CONFIG:
-            oldest = next(iter(self._data))
-            del self._data[oldest]
-        self._persist()
+        def update(ports: dict) -> dict:
+            result = ports.copy()
+            result[port] = {**result.pop(port, {}), **cfg}
+            while len(result) > _MAX_UART_CONFIG:
+                del result[next(iter(result))]
+            return self._normalize_ports(result)
+
+        self._save(update)
 
     def note(self, port: str) -> str:
-        """获取端口备注，无则返回空字符串。"""
-        entry = self._data.get(port)
-        if not entry:
-            return ""
-        val = entry.get("note", "")
-        # 防御旧版数据损坏：note 字段为非字符串时返回空
-        return val if isinstance(val, str) else ""
+        value = self._data.get(port, {}).get("note", "")
+        return value if isinstance(value, str) else ""
 
     def save_note(self, port: str, note: str) -> None:
-        """保存端口备注，保留已有参数。"""
-        entry = self._data.pop(port, {})
-        entry["note"] = note
-        self._data[port] = entry
-        while len(self._data) > _MAX_UART_CONFIG:
-            oldest = next(iter(self._data))
-            del self._data[oldest]
-        self._persist()
+        self.save(port, {"note": note})
 
-    # ---------- 持久化 ----------
-    def _load(self) -> None:
-        try:
-            if self._path.exists():
-                with open(self._path, "r", encoding="utf-8") as f:
-                    loaded = json.load(f)
-                    if isinstance(loaded, dict):
-                        # 按 COM 数字排序，兼容直接从 app.json 拷过来的数据
-                        self._data = dict(
-                            sorted(loaded.items(), key=lambda kv: _com_sort_key(kv[0]))
-                        )
-        except Exception:
-            pass
-
-    def _persist(self) -> None:
-        self._dir.mkdir(parents=True, exist_ok=True)
-        try:
-            data = dict(
-                sorted(self._data.items(), key=lambda kv: _com_sort_key(kv[0]))
-            )
-            with open(self._path, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2, ensure_ascii=False)
-        except Exception:
-            pass
-
-
-# ---------- 检索历史 --------------------------
-# 独立持久化：<config_dir>/search-history/history.json
 
 _SEARCH_HISTORY_MAX = 32
 
 
-class SearchHistory:
-    """检索历史，独立 JSON 文件读写。"""
+class SearchHistory(_History):
+    """检索历史，普通和终端模式共用。"""
 
     def __init__(self) -> None:
-        self._dir = _CONFIG_DIR / "search-history"
-        self._path = self._dir / "history.json"
-        self._items: list[str] = []
-        self._load()
+        super().__init__(_CONFIG_DIR / "search-history" / "history.json", list, self._clean)
+
+    @staticmethod
+    def _clean(items: list) -> list[str]:
+        if not isinstance(items, list):
+            raise ValueError("检索历史必须是列表")
+        texts = (str(item).strip() for item in items)
+        return list(dict.fromkeys(s for s in texts if s))[:_SEARCH_HISTORY_MAX]
 
     @property
     def items(self) -> list[str]:
-        return list(self._items)
+        return list(self._data)
 
     def load_into(self, target: list[str]) -> None:
-        """加载到给定的列表（去重、去空、截断到 32）。"""
-        raw = self._items
-        hist: list[str] = []
-        for item in raw:
-            s = str(item).strip()
-            if s and s not in hist:
-                hist.append(s)
-        target.clear()
-        target.extend(hist[:_SEARCH_HISTORY_MAX])
+        target[:] = self._data
+
+    def add(self, text: str) -> None:
+        if text.strip():
+            self._save(lambda latest: self._clean([text, *latest]))
+
+    def clear(self) -> None:
+        self._save(lambda _: [])
 
     def save(self, items: list[str]) -> None:
-        """保存列表（去重、去空、截断到 32）并落盘。"""
-        seen: set[str] = set()
-        cleaned: list[str] = []
-        for item in items:
-            s = str(item).strip()
-            if s and s not in seen:
-                seen.add(s)
-                cleaned.append(s)
-        self._items = cleaned[:_SEARCH_HISTORY_MAX]
-        self._persist()
+        """显式替换整个列表。单项操作使用 add 和 clear。"""
+        self._save(lambda _: self._clean(items))
 
-    # ---------- 持久化 ----------
-    def _load(self) -> None:
-        try:
-            if self._path.exists():
-                with open(self._path, "r", encoding="utf-8") as f:
-                    loaded = json.load(f)
-                    if isinstance(loaded, list):
-                        self._items = loaded
-        except Exception:
-            pass
-
-    def _persist(self) -> None:
-        self._dir.mkdir(parents=True, exist_ok=True)
-        try:
-            with open(self._path, "w", encoding="utf-8") as f:
-                json.dump(self._items, f, indent=2, ensure_ascii=False)
-        except Exception:
-            pass
-
-
-# ---------- 发送历史 --------------------------
-# 独立持久化：<config_dir>/tx-history/history.json
 
 _TX_HISTORY_MAX = 99
 
 
-class TxHistory:
-    """发送历史，独立 JSON 文件读写。每项 {"text": str, "hex": bool, "crlf": bool}。"""
+class TxHistory(_History):
+    """发送历史，按 text、hex 和 crlf 联合去重。"""
 
     def __init__(self) -> None:
-        self._dir = _CONFIG_DIR / "tx-history"
-        self._path = self._dir / "history.json"
-        self._items: list[dict] = []
-        self._persist_failed = False
-        self._load()
+        super().__init__(_CONFIG_DIR / "tx-history" / "history.json", list, self._clean)
 
     @property
     def items(self) -> list[dict]:
-        """返回历史列表副本。"""
-        return list(self._items)
+        return list(self._data)
 
     @staticmethod
-    def _entry_key(text: str, hex_enabled: bool, crlf_enabled: bool) -> tuple[str, bool, bool]:
-        return text, bool(hex_enabled), bool(crlf_enabled)
+    def _clean(items: list) -> list[dict]:
+        if not isinstance(items, list):
+            raise ValueError("发送历史必须是列表")
+        seen = set()
+        cleaned = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            text = str(item.get("text", ""))
+            key = text, bool(item.get("hex")), bool(item.get("crlf"))
+            if text and key not in seen:
+                seen.add(key)
+                cleaned.append({"text": text, "hex": key[1], "crlf": key[2]})
+                if len(cleaned) == _TX_HISTORY_MAX:
+                    break
+        return cleaned
 
     def add(self, text: str, hex_enabled: bool, crlf_enabled: bool) -> None:
-        """记录一条发送历史。按 text+hex+crlf 联合去重，超量淘汰尾部。"""
-        s = str(text)
-        if s == "":
+        entry = {"text": str(text), "hex": bool(hex_enabled), "crlf": bool(crlf_enabled)}
+        if not entry["text"]:
             return
-        key = self._entry_key(s, hex_enabled, crlf_enabled)
-        if self._items:
-            first = self._items[0]
-            if self._entry_key(first["text"], first["hex"], first["crlf"]) == key:
-                # 定时发送常常重复首条。只有上一次落盘失败时才需要重试。
-                if self._persist_failed:
-                    self._persist()
-                return
-        # 仅移出完全相同组合，HEX/CRLF 变体互不覆盖
-        self._items = [
-            it for it in self._items
-            if self._entry_key(
-                str(it.get("text", "")),
-                bool(it.get("hex", False)),
-                bool(it.get("crlf", False)),
-            ) != key
-        ]
-        self._items.insert(0, {"text": s, "hex": bool(hex_enabled), "crlf": bool(crlf_enabled)})
-        # 超量淘汰
-        if len(self._items) > _TX_HISTORY_MAX:
-            self._items = self._items[:_TX_HISTORY_MAX]
-        self._persist()
+        # 定时重复发送跳过读写。若别的窗口刚清空历史，通知到达前也能重新记录。
+        if self._data and self._data[0] == entry and self._saved_mtime is not None:
+            try:
+                if self.path.stat().st_mtime_ns == self._saved_mtime:
+                    return
+            except OSError:
+                pass
+        self._save(lambda latest: ([entry] + [it for it in latest if it != entry])[:_TX_HISTORY_MAX])
 
     def clear(self) -> None:
-        """ponytail: 清空全部发送历史并即时落盘。"""
-        self._items.clear()
-        self._persist()
+        self._save(lambda _: [])
 
     def remove(self, entry: dict) -> bool:
-        """删除指定的文本和发送模式组合。"""
-        key = self._entry_key(entry.get("text", ""), entry.get("hex", False), entry.get("crlf", False))
-        remaining = [
-            item for item in self._items
-            if self._entry_key(item["text"], item["hex"], item["crlf"]) != key
-        ]
-        if len(remaining) == len(self._items):
-            return False
-        self._items = remaining
-        self._persist()
-        return True
-
-    # ---------- 持久化 ----------
-    def _load(self) -> None:
-        try:
-            if self._path.exists():
-                with open(self._path, "r", encoding="utf-8") as f:
-                    loaded = json.load(f)
-                    if isinstance(loaded, list):
-                        cleaned: list[dict] = []
-                        seen: set[tuple[str, bool, bool]] = set()
-                        for it in loaded:
-                            if not isinstance(it, dict):
-                                continue
-                            text = str(it.get("text", ""))
-                            if text == "":
-                                continue
-                            hex_enabled = bool(it.get("hex", False))
-                            crlf_enabled = bool(it.get("crlf", False))
-                            key = self._entry_key(text, hex_enabled, crlf_enabled)
-                            if key in seen:
-                                continue
-                            seen.add(key)
-                            cleaned.append({"text": text, "hex": hex_enabled, "crlf": crlf_enabled})
-                        self._items = cleaned[:_TX_HISTORY_MAX]
-        except Exception:
-            pass
-
-    def _persist(self) -> None:
-        try:
-            self._dir.mkdir(parents=True, exist_ok=True)
-            with open(self._path, "w", encoding="utf-8") as f:
-                json.dump(self._items, f, indent=2, ensure_ascii=False)
-            self._persist_failed = False
-        except Exception:
-            self._persist_failed = True
+        return self._save(lambda latest: [it for it in latest if it != entry])
 
 
 # ---------- 接收文本颜色高亮 --------------------------
 # 独立持久化：<config_dir>/color-text/color_text.json
 
-class RxColorHighlight:
+class RxColorHighlight(SharedJson):
     """接收区文本颜色过滤，独立 JSON 文件读写。"""
 
     def __init__(self) -> None:
-        self._dir = _CONFIG_DIR / "color-text"
-        self._path = self._dir / "color_text.json"
-        self._groups: list[dict] = []
-        self._load()
+        super().__init__(_CONFIG_DIR / "color-text" / "color_text.json", self._defaults, self._normalize_groups)
+
+    @classmethod
+    def _defaults(cls) -> list[dict]:
+        return [cls.default_group(i) for i in range(RX_COLOR_DEFAULT_GROUP_COUNT)]
+
+    @classmethod
+    def _normalize_groups(cls, loaded: list) -> list[dict]:
+        if not isinstance(loaded, list) or not loaded:
+            raise ValueError("关键词分组必须是非空列表")
+        # 外部配置超出上限时保留全部；仅补缺失字段，已有文本与选项保持原样。
+        normalized = cls._clean_groups(loaded)
+        return [{**defaults, **group} for defaults, group in zip(normalized, loaded)]
 
     @property
     def items(self) -> list[dict]:
         """返回独立副本，编辑草稿不会修改已保存的颜色和关键词。"""
-        return deepcopy(self._groups)
+        return deepcopy(self._data)
 
     @staticmethod
     def default_group(index: int) -> dict:
@@ -603,39 +528,19 @@ class RxColorHighlight:
             })
         return cleaned
 
-    def save(self, groups: list[dict]) -> None:
+    def save(self, groups: list[dict], *, expected: list[dict] | None = None) -> bool:
         """保存实际数量的颜色组；拒绝越界输入，避免静默截断已有数据。"""
         if not isinstance(groups, list) or not 1 <= len(groups) <= RX_COLOR_MAX_GROUPS:
             raise ValueError(f"关键词分组数量必须为 1～{RX_COLOR_MAX_GROUPS} 组")
         cleaned = self._clean_groups(groups)
-        self._groups = cleaned
-        self._persist()
-
-    # ---------- 持久化 ----------
-    def _load(self) -> None:
-        try:
-            if self._path.exists():
-                with open(self._path, "r", encoding="utf-8") as f:
-                    loaded = json.load(f)
-                if isinstance(loaded, list) and loaded:
-                    # 外部配置超出上限时保留全部，交由配置窗口删减后保存。
-                    normalized = self._clean_groups(loaded)
-                    # 仅补缺失字段，已有文本与选项在读取时保持原样。
-                    self._groups = [
-                        {**defaults, **group} for defaults, group in zip(normalized, loaded)
-                    ]
-                    return
-        except (OSError, ValueError, TypeError):
-            pass
-        self._groups = [self.default_group(index) for index in range(RX_COLOR_DEFAULT_GROUP_COUNT)]
-
-    def _persist(self) -> None:
-        self._dir.mkdir(parents=True, exist_ok=True)
-        try:
-            with open(self._path, "w", encoding="utf-8") as f:
-                json.dump(self._groups, f, indent=2, ensure_ascii=False)
-        except Exception:
-            pass
+        # 在同一把锁内检查编辑起点，防止打开对话框后覆盖其他窗口的修改。
+        with json_lock(self.path):
+            latest = self._read()
+            conflict = expected is not None and latest != expected and latest != cleaned
+            if not conflict and latest != cleaned:
+                atomic_write_json(self.path, cleaned)
+        self._replace(latest if conflict else cleaned)
+        return not conflict
 
 
 # 全局单例
@@ -644,3 +549,10 @@ uart_history = UartHistory()
 search_history = SearchHistory()
 tx_history = TxHistory()
 rx_color_hilight = RxColorHighlight()
+
+
+def watch_shared_data(parent, refresh_commands) -> SharedDataWatcher:
+    stores = (uart_history, search_history, tx_history, rx_color_hilight)
+    callbacks = {store.path.parent: store.reload for store in stores}
+    callbacks[_CONFIG_DIR / "cmd"] = refresh_commands
+    return SharedDataWatcher(parent, callbacks)

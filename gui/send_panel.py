@@ -216,7 +216,8 @@ class SendPanel(QWidget):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.addWidget(grp)
 
-        self._load_history()
+        tx_history.changed.connect(self.refresh_tx_history)
+        self.refresh_tx_history()
         QTimer.singleShot(0, self._warm_history_menu)
         self._update_tx_byte_count()
 
@@ -298,7 +299,6 @@ class SendPanel(QWidget):
         if data:
             self.send_requested.emit(data, hex_on)
             tx_history.add(text, hex_on, crlf_on)
-            self._history_items = tx_history.items
             self._history_index = -1
             self._history_draft = ""
 
@@ -477,10 +477,14 @@ class SendPanel(QWidget):
         QTimer.singleShot(0, self._position_overlay_btns)
 
     # ---------- 发送历史 ----------
-    def _load_history(self) -> None:
+    def refresh_tx_history(self) -> None:
+        """刷新候选和已展开的菜单，不改动本窗口的编辑内容或发送选项。"""
+        index = self._history_index
+        previous = self._history_items[index] if 0 <= index < len(self._history_items) else None
         self._history_items = tx_history.items
-        self._history_index = -1
-        self._history_draft = ""
+        self._history_index = self._history_items.index(previous) if previous in self._history_items else -1
+        if self._history_menu is not None and self._history_menu.isVisible():
+            self._refresh_open_history_menu()
 
     def _position_overlay_btns(self) -> None:
         """定位 sendInput 右下角 overlay，并为滚动条预留空间。"""
@@ -601,7 +605,6 @@ class SendPanel(QWidget):
     def _cycle_send_history(self, up: bool) -> bool:
         """↑↓ 切历史：多行光标移动优先，单行/边界切历史。
         ↑ → 向旧遍历(direction=+1)，↓ → 向新回退(direction=-1)。"""
-        self._history_items = tx_history.items
         if not self._history_items:
             return False
         block_count = self.input.document().blockCount()
@@ -686,7 +689,6 @@ class SendPanel(QWidget):
         tx_history.clear()
         self._invalidate_history_menu()
         self.input.clear()
-        self._history_items = []
         self._history_index = -1
         self._history_draft = ""
         self._update_tx_byte_count()
@@ -717,7 +719,6 @@ class SendPanel(QWidget):
 
     def _show_history_menu(self, _checked: bool = False, *, show: bool = True) -> None:
         """历史内容变化时只同步行，主题或可用尺寸变化时重建菜单。"""
-        self._history_items = tx_history.items
         items = self._history_items
         if not items:
             self._invalidate_history_menu()
@@ -839,7 +840,8 @@ class SendPanel(QWidget):
         if tx_history.remove(entry):
             self._history_index = -1
             self._history_draft = ""
-        # 同时刷新缓存快照，避免删除后再次展开时重建；也处理已被淘汰的条目。
+
+    def _refresh_open_history_menu(self) -> None:
         self._show_history_menu(show=False)
         menu = self._history_menu
         if menu is not None and menu.isVisible():

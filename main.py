@@ -45,10 +45,6 @@ def _set_windows_english_keyboard_layout_once() -> None:
 
 
 def _run_app() -> int:
-    from config.app_config import config, rx_color_hilight
-    from gui.main_window import MainWindow
-    from utils.font_manager import load_bundled_fonts
-    from utils.theme import apply_theme
     # Windows 任务栏图标依赖 AppUserModelID，需在 QApplication 前设置
     if sys.platform == "win32":
         try:
@@ -58,6 +54,11 @@ def _run_app() -> int:
     _set_windows_english_keyboard_layout_once()
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
+    # 共享历史对象使用 Qt 信号，需在 QApplication 创建后初始化。
+    from config.app_config import config
+    from gui.main_window import MainWindow
+    from utils.font_manager import load_bundled_fonts
+    from utils.theme import apply_theme
     # 设置窗口图标
     if getattr(sys, "frozen", False):
         base = Path(sys._MEIPASS)
@@ -90,8 +91,6 @@ def _run_app() -> int:
     # 加载发送回显开关状态
     if config.tx_echo_enabled:
         win.config_panel.tx_echo_chk.setChecked(True)
-    # 加载接收文本颜色高亮配置
-    win.receive_panel.set_rx_color_hilights(rx_color_hilight.items)
     # 同步主题菜单文本标记
     win._sync_theme_menu_marker(theme)
     # 同步编码菜单文本标记

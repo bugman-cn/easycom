@@ -5,12 +5,36 @@ from bisect import bisect_left, bisect_right
 from collections import deque
 from time import perf_counter
 
-from PySide6.QtCore import QObject, QEvent, QPoint, QTimer, Signal
+from PySide6.QtCore import QObject, QEvent, QPoint, QSignalBlocker, QTimer, Signal
 from PySide6.QtGui import QTextCharFormat, QTextCursor
-from PySide6.QtWidgets import QTextEdit
+from PySide6.QtWidgets import QComboBox, QTextEdit
 
 from config.runtime import RX_SEARCH_MAX_MATCHES, SEARCH_DEBOUNCE_INTERVAL_MS, SEARCH_SLICE_BUDGET_MS
 from core.text_matching import SearchPattern
+
+
+def sync_search_history(combo: QComboBox, items: list[str], nav_index: int) -> int:
+    """仅刷新历史候选，保留本窗口的检索文本、光标、选区和导航项。"""
+    previous = combo.itemText(nav_index) if nav_index >= 0 else None
+    editor = combo.lineEdit()
+    text = editor.text()
+    cursor = editor.cursorPosition()
+    start, end = editor.selectionStart(), editor.selectionEnd()
+    popup_visible = combo.view().isVisible()
+    with QSignalBlocker(combo), QSignalBlocker(editor):
+        combo.clear()
+        combo.addItems(items)
+        combo.setCurrentIndex(-1)
+        combo.setEditText(text)
+        if start < 0:
+            editor.setCursorPosition(cursor)
+        elif cursor == start:
+            editor.setSelection(end, start - end)
+        else:
+            editor.setSelection(start, end - start)
+    if popup_visible and items:
+        combo.showPopup()
+    return items.index(previous) if previous in items else -1
 
 
 class DocumentSearch(QObject):

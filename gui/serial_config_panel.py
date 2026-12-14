@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import logging
 
-from PySide6.QtCore import QEasingCurve, QObject, QPropertyAnimation, QThreadPool, Qt, QTimer, Signal
+from PySide6.QtCore import QEasingCurve, QObject, QPropertyAnimation, QSignalBlocker, QThreadPool, Qt, QTimer, Signal
 from PySide6.QtGui import QIntValidator
 from config.layout import (
     CONTROL_HEIGHT,
@@ -134,10 +134,12 @@ class SerialConfigPanel(QWidget):
         self._reconf_timer.timeout.connect(self._do_reconfigure)
 
         # 备注保存 debounce（200ms）
+        self._pending_note: tuple[str, str] | None = None
         self._note_save_timer = QTimer(self)
         self._note_save_timer.setSingleShot(True)
         self._note_save_timer.setInterval(UI_DEBOUNCE_INTERVAL_MS)
-        self._note_save_timer.timeout.connect(self._do_save_note)
+        self._note_save_timer.timeout.connect(self.flush_pending_note)
+        uart_history.changed.connect(self.refresh_uart_history)
 
         # 自动轮询串口插拔（2000ms），不断开已连接端口
         self._poll_timer = QTimer(self)
@@ -471,38 +473,52 @@ class SerialConfigPanel(QWidget):
         if not port or port == "NULL":
             return
         cfg = self.get_config()
-        entry = {"note": self.note_edit.text().strip()}
-        entry.update({
+        # 备注单独写入，避免用本地旧值覆盖其他窗口刚保存的修改。
+        uart_history.save(port, {
             "baudrate": cfg["baudrate"],
             "bytesize": cfg["bytesize"],
             "stopbits": cfg["stopbits"],
             "parity": cfg["parity"],
         })
-        uart_history.save(port, entry)
 
     def _on_note_changed(self) -> None:
         """备注文本变更，200ms debounce 后自动保存。"""
-        self._note_save_timer.start()
-
-    def _do_save_note(self) -> None:
         port = self.port_combo.currentText()
         if not port or port == "NULL":
             return
-        uart_history.save_note(port, self.note_edit.text().strip())
+        self._pending_note = (port, self.note_edit.text().strip())
+        self._note_save_timer.start()
+
+    def flush_pending_note(self) -> None:
+        if self._pending_note is None:
+            return
+        self._note_save_timer.stop()
+        port, note = self._pending_note
+        # 本次保存也会发出 changed，保留用户还在输入的首尾空格与光标位置。
+        uart_history.save_note(port, note)
+        self._pending_note = None
+
+    def refresh_uart_history(self) -> None:
+        """保留待保存的本地输入。串口参数只在切换端口时加载，避免触发重连。"""
+        if self._pending_note is not None:
+            return
+        port = self.port_combo.currentText()
+        note = uart_history.note(port) if port and port != "NULL" else ""
+        if note != self.note_edit.text():
+            with QSignalBlocker(self.note_edit):
+                self.note_edit.setText(note)
 
     def _on_port_changed(self, port: str) -> None:
         """串口号切换时加载已保存的配置和备注。"""
+        self.flush_pending_note()
+        self.refresh_uart_history()
         self._update_port_tooltip()
         # 用户主动切换端口时先恢复正常样式，后续轮询按实际状态重新判定
         self.port_combo.setStyleSheet(
             f"QComboBox {{ font-family: {get_display_font_css_stack()}; }}"
         )
         if not port or port == "NULL":
-            self.note_edit.clear()
             return
-        # 加载备注
-        note = uart_history.note(port)
-        self.note_edit.setText(note)
         # 加载配置参数
         saved = uart_history.get(port)
         if saved:
