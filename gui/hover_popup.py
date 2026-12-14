@@ -1,7 +1,7 @@
 """通用 hover 弹窗：悬停 delay 后在控件上方滑出说明文本。"""
 from __future__ import annotations
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QRect, Qt, QTimer
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, Qt, QTimer, Slot
 from PySide6.QtWidgets import QLabel, QWidget
 from config.layout import (
     TOOLTIP_EDGE_GAP_PX,
@@ -31,7 +31,7 @@ class HoverPopup(QObject):
         self._side = side
         self._align = align
         self._popup: QLabel | None = None
-        self._timer = QTimer(widget)
+        self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self._show)
         widget.installEventFilter(self)
@@ -42,11 +42,11 @@ class HoverPopup(QObject):
         t = event.type()
         if t == QEvent.Type.Enter:
             self._timer.start(self.DELAY_MS)
-        elif t in (QEvent.Type.Leave, QEvent.Type.MouseButtonPress):
-            self._timer.stop()
-            self._hide()
-        elif t == QEvent.Type.Move:
-            self._hide()
+        elif t in (
+            QEvent.Type.Leave, QEvent.Type.MouseButtonPress, QEvent.Type.Move,
+            QEvent.Type.Hide, QEvent.Type.WindowDeactivate,
+        ):
+            self.close()
         return False
 
     def _show(self) -> None:
@@ -54,6 +54,8 @@ class HoverPopup(QObject):
             return
         w = self._widget
         popup = QLabel(self._text, w.window())
+        # 标签挂在窗口上，提示对象被单独替换或销毁时也要清理。
+        self.destroyed.connect(popup.deleteLater)
         popup.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         popup.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         popup.raise_()
@@ -101,6 +103,7 @@ class HoverPopup(QObject):
             self._popup.deleteLater()
             self._popup = None
 
+    @Slot()
     def close(self) -> None:
         """立即关闭提示，供替换或销毁拥有者时调用。"""
         self._timer.stop()

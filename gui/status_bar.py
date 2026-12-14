@@ -206,7 +206,7 @@ class StatusBar(QWidget):
         self._left_label.setMinimumWidth(0)
 
         self._reset_btn = QPushButton(" 清除 ")
-        self._reset_btn.setObjectName("sendBtn")
+        self._reset_btn.setObjectName("statusResetBtn")
         self._reset_btn.setFixedHeight(STATUS_RESET_BUTTON_HEIGHT)
         self._reset_btn.clicked.connect(self.reset_counters)
 

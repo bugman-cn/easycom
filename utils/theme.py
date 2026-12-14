@@ -11,7 +11,10 @@ from PySide6.QtGui import QPalette, QColor
 from PySide6.QtWidgets import QApplication, QWidget
 from config.layout import INPUT_CORNER_RADIUS, SCROLL_BAR_WIDTH, TOOLTIP_RADIUS_PX
 from config.theme import THEME_COLORS
-from config.ui import DEFAULT_CONTROL_EMOJI_FONT_SIZE_PT, DEFAULT_UI_FONT_SIZE_PT, EXT_CMD_FONT_SIZE_PT
+from config.ui import (
+    DEFAULT_CONTROL_EMOJI_FONT_SIZE_PT, DEFAULT_UI_FONT_SIZE_PT,
+    EXT_CMD_FONT_SIZE_PT, EXT_CMD_NOTE_FONT_SIZE_PT,
+)
 
 # 主题键
 LIGHT = "light"
@@ -114,12 +117,12 @@ def apply_theme(app: QApplication, mode: str, window: QWidget | None = None) -> 
         f"QTextEdit#sendInput {{ border: none; background: transparent; border-top-right-radius: {INPUT_CORNER_RADIUS}px; border-bottom-right-radius: {INPUT_CORNER_RADIUS}px; }}"
         f"QWidget#keywordInputWrap {{ border: none; border-radius: {INPUT_CORNER_RADIUS}px; background: {c('text_area_bg')}; }}"
         "QTextEdit#keywordInput { border: none; background: transparent; }"
-        f"QPushButton#sendBtn {{ border: none; background: {c('send_btn')}; border-radius: 4px; font-family: {display_font_css}; }}"
-        f"QPushButton#sendBtn:hover {{ background: {c('send_btn_hover')}; }}"
+        f"QPushButton#statusResetBtn {{ border: none; background: {c('status_reset_btn')}; border-radius: 4px; font-family: {display_font_css}; }}"
+        f"QPushButton#statusResetBtn:hover {{ background: {c('status_reset_btn_hover')}; }}"
         f"QLineEdit#msInput {{ border: none; border-radius: {INPUT_CORNER_RADIUS}px; }}"
         "QLineEdit#extCmdInput, QLineEdit#extCmdInput QLabel#crlfGhost, "
         f"QTextEdit#extCmdPreview {{ font-size: {EXT_CMD_FONT_SIZE_PT}pt; }}"
-        f"QLabel#extCmdNumber, QTextEdit#extCmdNote {{ font-size: {EXT_CMD_FONT_SIZE_PT}pt; "
+        f"QLabel#extCmdNumber, QTextEdit#extCmdNote {{ font-size: {EXT_CMD_NOTE_FONT_SIZE_PT}pt; "
         f"color: {c('command_note')}; background: transparent; }}"
         "QTextEdit#extCmdNote { border: 1px solid transparent; border-radius: 4px; }"
         f"QTextEdit#extCmdNote:focus {{ background: {c('base')}; border-color: {c('highlight')}; }}"
