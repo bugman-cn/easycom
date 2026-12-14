@@ -82,7 +82,7 @@ from gui.receive_panel import ReceivePanel
 from gui.send_panel import SendPanel
 from gui.serial_config_panel import SerialConfigPanel
 from gui.status_bar import StatusBar
-from gui.title_bar import TitleBar
+from gui.title_bar import ChoiceMenu, TitleBar
 from utils.font_manager import DISPLAY_FAMILY, choose_font_size, get_display_font
 from utils.theme import apply_theme
 from gui.color_picker import ColorPickerDialog
@@ -735,117 +735,50 @@ class MainWindow(QMainWindow):
         return False
 
     def _build_menus(self) -> None:
-        """创建菜单并注入标题栏。"""
-        # 主题菜单
-        theme_menu = QMenu(self)
-        self._dark_action = theme_menu.addAction("深色")
-        self._light_action = theme_menu.addAction("浅色")
-        self._dark_action.triggered.connect(lambda: self._on_menu_theme_changed("dark"))
-        self._light_action.triggered.connect(lambda: self._on_menu_theme_changed("light"))
-        self._sync_theme_menu_marker(config.theme)
-        self.title_bar.add_menu_button("主题", theme_menu)
+        self._theme_menu = ChoiceMenu(
+            "主题", self, {"dark": "深色", "light": "浅色"}, config.theme, self._apply_theme,
+        )
+        self.title_bar.add_menu_button("主题", self._theme_menu)
 
-        # 设置菜单
-        settings_menu = QMenu(self)
-        auto_save_action = settings_menu.addAction("自动保存日志…")
-        auto_save_action.triggered.connect(self._on_auto_save_settings)
-        font_action = settings_menu.addAction("字体大小…")
-        font_action.triggered.connect(self._on_font_size)
-        buf_action = settings_menu.addAction("缓冲区大小…")
-        buf_action.triggered.connect(self._on_buffer_size_settings)
-        ts_cfg_action = settings_menu.addAction("时间戳配置…")
-        ts_cfg_action.triggered.connect(self._on_ts_color_settings)
-        rx_color_action = settings_menu.addAction("关键字配置…")
-        rx_color_action.triggered.connect(self._on_rx_color_hilight)
-        # 接收编码子菜单
-        enc_menu = settings_menu.addMenu("接收编码")
-        self._utf8_action = enc_menu.addAction("UTF-8")
-        self._gbk_action = enc_menu.addAction("GBK")
-        self._utf8_action.triggered.connect(lambda: self._on_encoding_menu_changed("UTF-8"))
-        self._gbk_action.triggered.connect(lambda: self._on_encoding_menu_changed("GBK"))
-        self._sync_encoding_menu_marker(config.encoding)
+        settings = QMenu(self)
+        for label, callback in (
+            ("自动保存日志…", self._on_auto_save_settings),
+            ("字体大小…", self._on_font_size),
+            ("缓冲区大小…", self._on_buffer_size_settings),
+            ("时间戳配置…", self._on_ts_color_settings),
+            ("关键字配置…", self._on_rx_color_hilight),
+        ):
+            settings.addAction(label).triggered.connect(callback)
 
-        # 发送编码子菜单
-        tx_enc_menu = settings_menu.addMenu("发送编码")
-        self._tx_utf8_action = tx_enc_menu.addAction("UTF-8")
-        self._tx_gbk_action = tx_enc_menu.addAction("GBK")
-        self._tx_utf8_action.triggered.connect(lambda: self._on_tx_encoding_menu_changed("UTF-8"))
-        self._tx_gbk_action.triggered.connect(lambda: self._on_tx_encoding_menu_changed("GBK"))
-        self._sync_tx_encoding_menu_marker(config.tx_encoding)
+        encodings = {"UTF-8": "UTF-8", "GBK": "GBK"}
+        self._encoding_menu = ChoiceMenu(
+            "接收编码", settings, encodings, config.encoding, self._on_encoding_menu_changed,
+        )
+        self._tx_encoding_menu = ChoiceMenu(
+            "发送编码", settings, encodings, config.tx_encoding, self._on_tx_encoding_menu_changed,
+        )
+        self._line_ending_menu = ChoiceMenu(
+            "发送换行符", settings, {"\r\n": "\\r\\n", "\r": "\\r", "\n": "\\n"},
+            config.tx_line_ending, self._on_line_ending_changed,
+        )
+        self._scroll_menu = ChoiceMenu(
+            "接收区滚动", settings, {"manual": "手动模式", "semi_auto": "半自动模式"},
+            config.scroll_mode, self._on_scroll_mode_changed,
+        )
+        self._keep_awake_menu = ChoiceMenu(
+            "屏幕常亮", settings, {False: "关闭", True: "开启"}, config.keep_awake, self._on_keep_awake_changed,
+        )
+        for menu in (self._encoding_menu, self._tx_encoding_menu, self._line_ending_menu,
+                     self._scroll_menu, self._keep_awake_menu):
+            settings.addMenu(menu)
+        settings.addSeparator()
+        settings.addAction("恢复默认…").triggered.connect(self._on_reset_defaults)
+        self.title_bar.add_menu_button("设置", settings)
 
-        # 发送换行符子菜单
-        le_menu = settings_menu.addMenu("发送换行符")
-        self._le_crlf_action = le_menu.addAction("\\r\\n")
-        self._le_cr_action = le_menu.addAction("\\r")
-        self._le_lf_action = le_menu.addAction("\\n")
-        self._le_crlf_action.triggered.connect(lambda: self._on_line_ending_changed("\r\n"))
-        self._le_cr_action.triggered.connect(lambda: self._on_line_ending_changed("\r"))
-        self._le_lf_action.triggered.connect(lambda: self._on_line_ending_changed("\n"))
-        self._sync_line_ending_menu_marker(config.tx_line_ending)
-
-        # 接收区滚动模式子菜单
-        scroll_menu = settings_menu.addMenu("接收区滚动")
-        self._scroll_manual_action = scroll_menu.addAction("手动模式")
-        self._scroll_semi_action = scroll_menu.addAction("半自动模式")
-        self._scroll_manual_action.triggered.connect(lambda: self._on_scroll_mode_changed("manual"))
-        self._scroll_semi_action.triggered.connect(lambda: self._on_scroll_mode_changed("semi_auto"))
-        self._sync_scroll_mode_menu_marker(config.scroll_mode)
-
-        # 屏幕常亮子菜单
-        keep_awake_menu = settings_menu.addMenu("屏幕常亮")
-        self._keep_awake_off_action = keep_awake_menu.addAction("关闭")
-        self._keep_awake_on_action = keep_awake_menu.addAction("开启")
-        self._keep_awake_off_action.triggered.connect(lambda: self._on_keep_awake_changed(False))
-        self._keep_awake_on_action.triggered.connect(lambda: self._on_keep_awake_changed(True))
-        self._sync_keep_awake_menu_marker(config.keep_awake)
-
-        settings_menu.addSeparator()
-        reset_action = settings_menu.addAction("恢复默认…")
-        reset_action.triggered.connect(self._on_reset_defaults)
-        self.title_bar.add_menu_button("设置", settings_menu)
-
-        # 关于菜单
         about_menu = QMenu(self)
-        about_action = about_menu.addAction("关于")
-        about_action.triggered.connect(self._on_about)
+        about_menu.addAction("关于").triggered.connect(self._on_about)
         about_menu.addAction("检查更新…").triggered.connect(self._on_check_update)
         self.title_bar.add_menu_button("关于", about_menu)
-
-    def _on_menu_theme_changed(self, mode: str) -> None:
-        self._apply_theme(mode)
-
-    def _sync_theme_menu_marker(self, mode: str) -> None:
-        """用清晰文本符号标记当前主题，替代默认勾选指示器。"""
-        self._light_action.setText(f"{'●' if mode == 'light' else '○'} 浅色")
-        self._dark_action.setText(f"{'●' if mode == 'dark' else '○'} 深色")
-
-    def _sync_encoding_menu_marker(self, encoding: str) -> None:
-        """用清晰文本符号标记当前编码，替代默认勾选指示器。"""
-        self._utf8_action.setText(f"{'●' if encoding == 'UTF-8' else '○'} UTF-8")
-        self._gbk_action.setText(f"{'●' if encoding == 'GBK' else '○'} GBK")
-
-    def _sync_tx_encoding_menu_marker(self, encoding: str) -> None:
-        """用清晰文本符号标记当前发送编码。"""
-        self._tx_utf8_action.setText(f"{'●' if encoding == 'UTF-8' else '○'} UTF-8")
-        self._tx_gbk_action.setText(f"{'●' if encoding == 'GBK' else '○'} GBK")
-
-    def _sync_line_ending_menu_marker(self, mode: str) -> None:
-        """用清晰文本符号标记当前换行符。"""
-        crlf = "\r\n"
-        cr = "\r"
-        lf = "\n"
-        self._le_crlf_action.setText(f"{'●' if mode == crlf else '○'} \\r\\n")
-        self._le_cr_action.setText(f"{'●' if mode == cr else '○'} \\r")
-        self._le_lf_action.setText(f"{'●' if mode == lf else '○'} \\n")
-
-    def _sync_scroll_mode_menu_marker(self, mode: str) -> None:
-        """用清晰文本符号标记当前滚动模式。"""
-        self._scroll_semi_action.setText(f"{'●' if mode == 'semi_auto' else '○'} 半自动模式")
-        self._scroll_manual_action.setText(f"{'●' if mode == 'manual' else '○'} 手动模式")
-
-    def _sync_keep_awake_menu_marker(self, enabled: bool) -> None:
-        self._keep_awake_on_action.setText(f"{'●' if enabled else '○'} 开启")
-        self._keep_awake_off_action.setText(f"{'○' if enabled else '●'} 关闭")
 
     def _set_keep_awake(self, enabled: bool) -> None:
         """Windows 下阻止系统空闲睡眠和显示器关闭。"""
@@ -862,22 +795,19 @@ class MainWindow(QMainWindow):
     def _on_keep_awake_changed(self, enabled: bool) -> None:
         config.keep_awake = enabled
         self._set_keep_awake(enabled)
-        self._sync_keep_awake_menu_marker(enabled)
+        self._keep_awake_menu.set_current(enabled)
 
     def _on_scroll_mode_changed(self, mode: str) -> None:
         """接收区滚动模式菜单项被选中。"""
         self.receive_panel.set_scroll_mode(mode)
-        self._sync_scroll_mode_menu_marker(mode)
+        self._scroll_menu.set_current(mode)
 
     def _on_line_ending_changed(self, mode: str) -> None:
         """发送换行符菜单项被选中。"""
         config.tx_line_ending = mode
-        self._sync_line_ending_menu_marker(mode)
-        # 刷新幽灵文本和 🔚 按钮 tooltip
-        self.send_panel._update_crlf_ghost()
-        self.send_panel._update_crlf_tooltip()
+        self._line_ending_menu.set_current(mode)
+        self.send_panel.refresh_line_ending_ui()
         self.ext_cmd_panel.refresh_line_ending_ui()
-        self.send_panel._update_tx_byte_count()
 
     def _apply_theme(self, mode: str) -> None:
         """统一主题切换入口，应用 QPalette、同步菜单与下拉、保存配置。"""
@@ -890,7 +820,7 @@ class MainWindow(QMainWindow):
         self.status_bar.refresh_theme_icon()
         self._snap_preview.set_theme(mode)
         # 同步主题菜单标记
-        self._sync_theme_menu_marker(mode)
+        self._theme_menu.set_current(mode)
         # 主题切换时更新时间戳有效颜色
         self.receive_panel.set_ts_color(config.ts_color_dark if mode == "dark" else config.ts_color_light)
         # 主题切换时更新检索高亮有效颜色
@@ -1083,7 +1013,7 @@ class MainWindow(QMainWindow):
         self.config_panel.cts_toggled.connect(self.worker.set_dtr)
         self.config_panel.rts_toggled.connect(self.worker.set_rts)
 
-        self.receive_panel.encoding_changed.connect(self._on_encoding_menu_sync)
+        self.receive_panel.encoding_changed.connect(self._encoding_menu.set_current)
         self.receive_panel.cleared.connect(self.status_bar.reset_counters)
         self.receive_panel.ext_cmd_toggled.connect(self._on_ext_cmd_toggled)
         self.receive_panel.serial_mode_toggled.connect(self._on_serial_mode_toggled)
@@ -1614,13 +1544,12 @@ class MainWindow(QMainWindow):
         """编码菜单项被选中，更新接收区编码。"""
         if config.serial_mode == "terminal" and encoding != config.encoding:
             self._flush_received()
-        self._sync_encoding_menu_marker(encoding)
         self.receive_panel.set_encoding(encoding)
 
     def _on_tx_encoding_menu_changed(self, encoding: str) -> None:
         """发送编码菜单项被选中，更新发送编码配置。"""
         config.tx_encoding = encoding
-        self._sync_tx_encoding_menu_marker(encoding)
+        self._tx_encoding_menu.set_current(encoding)
 
     def _on_rx_color_hilight(self) -> None:
         dlg = KeywordConfigDialog(self, rx_color_hilight.items)
@@ -1630,10 +1559,6 @@ class MainWindow(QMainWindow):
 
     def _refresh_keywords(self) -> None:
         self.receive_panel.set_rx_color_hilights(rx_color_hilight.items)
-
-    def _on_encoding_menu_sync(self, encoding: str) -> None:
-        """接收区编码变化后同步菜单勾选。"""
-        self._sync_encoding_menu_marker(encoding)
 
     def _on_auto_save_settings(self) -> None:
         dlg = AutoSaveDialog(self, enabled=config.auto_save_enabled, save_dir=config.auto_save_dir)

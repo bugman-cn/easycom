@@ -49,12 +49,11 @@ from config.layout import (
 )
 from config.runtime import FEEDBACK_RECOVERY_DELAY_MS
 from config.theme import FIXED_COLORS, THEME_COLORS
-from config.ui import EMOJI_BUTTON_TEXTS, SEND_HISTORY_MENU_FONT_SIZE_PT
+from config.ui import ECHO_NEWLINE_ICON, EMOJI_BUTTON_TEXTS, SEND_HISTORY_MENU_FONT_SIZE_PT
 from core.data_converter import append_crlf, bytes_to_hex, hex_string_to_bytes
 from gui.document_search import next_history_index
 from gui.emoji_button import DoubleClickEmojiButton, EmojiButton, get_emoji_icon_path
 from gui.line_number_gutter import LineNumberGutter
-from gui.receive_panel import ReceivePanel
 from gui.rounded_scroll_bar import RoundedScrollBar
 from utils.font_manager import apply_display_fallbacks, get_display_font_css_stack
 
@@ -575,6 +574,12 @@ class SendPanel(QWidget):
         le = config.tx_line_ending
         return le.replace("\r", "\\r").replace("\n", "\\n")
 
+    def refresh_line_ending_ui(self) -> None:
+        """换行设置变化时同步预览、按钮提示和发送字节数。"""
+        self._update_crlf_ghost()
+        self._update_crlf_tooltip()
+        self._update_tx_byte_count()
+
     def _update_crlf_tooltip(self) -> None:
         le_display = self._line_ending_text()
         self.crlf_chk.setToolTip(f"追加{le_display}: 启用" if self.crlf_chk.isChecked() else f"追加{le_display}: 禁用")
@@ -840,7 +845,7 @@ class SendPanel(QWidget):
         text = item.get("text", "")
         hex_on = item.get("hex", False)
         crlf_on = item.get("crlf", False)
-        display = text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", ReceivePanel.ECHO_NEWLINE_ICON)
+        display = text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", ECHO_NEWLINE_ICON)
         tags_w = 0
         tags: list[str] = []
         if hex_on or crlf_on:
@@ -876,7 +881,7 @@ class SendPanel(QWidget):
         shown = display
         if fm.horizontalAdvance(display) > label_width:
             shown = fm.elidedText(display, Qt.TextElideMode.ElideRight, label_width - fm.horizontalAdvance("...")).removesuffix("…") + "..."
-        text_lbl = QLabel(escape(shown).replace(ReceivePanel.ECHO_NEWLINE_ICON, f'<span style="color: {FIXED_COLORS["history_newline"]};">{ReceivePanel.ECHO_NEWLINE_ICON}</span>'))
+        text_lbl = QLabel(escape(shown).replace(ECHO_NEWLINE_ICON, f'<span style="color: {FIXED_COLORS["history_newline"]};">{ECHO_NEWLINE_ICON}</span>'))
         text_lbl.setTextFormat(Qt.TextFormat.RichText)
         text_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         text_lbl.setWordWrap(False)

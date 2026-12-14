@@ -5,9 +5,9 @@ from bisect import bisect_left, bisect_right
 from collections import deque
 from time import perf_counter
 
-from PySide6.QtCore import QObject, QEvent, QPoint, QSignalBlocker, QStringListModel, QTimer, Signal
-from PySide6.QtGui import QTextCharFormat, QTextCursor
-from PySide6.QtWidgets import QComboBox, QTextEdit
+from PySide6.QtCore import QObject, QEvent, QPoint, QSignalBlocker, QStringListModel, Qt, QTimer, Signal
+from PySide6.QtGui import QTextCharFormat, QTextCursor, QTextFormat
+from PySide6.QtWidgets import QComboBox, QLabel, QPlainTextEdit, QTextEdit
 
 from config.runtime import RX_SEARCH_MAX_MATCHES, SEARCH_DEBOUNCE_INTERVAL_MS, SEARCH_SLICE_BUDGET_MS
 from core.text_matching import SearchPattern
@@ -46,16 +46,62 @@ def sync_search_history(combo: QComboBox, items: list[str], nav_index: int | Non
     return items.index(previous) if previous in items else None
 
 
+class SearchHistoryNavigation(QObject):
+    """两个接收面板分别保留检索草稿，保存时机由各自面板决定。"""
+
+    def __init__(self, combo: QComboBox):
+        super().__init__(combo)
+        self.combo = combo
+        self.items: list[str] = []
+        self.index: int | None = -1
+        self.draft = ""
+        self.syncing = False
+        combo.installEventFilter(self)
+        combo.lineEdit().installEventFilter(self)
+
+    def refresh(self, items: list[str]) -> None:
+        self.items = items
+        self.index = sync_search_history(self.combo, items, self.index)
+
+    def reset(self, draft: str = "") -> None:
+        self.index = -1
+        self.draft = draft
+
+    def eventFilter(self, obj, event):
+        if event.type() != QEvent.Type.KeyPress or event.key() not in (Qt.Key.Key_Up, Qt.Key.Key_Down):
+            return False
+        if self.combo.view().isVisible():
+            return False
+        if self.index == -1:
+            self.draft = self.combo.currentText()
+        direction = 1 if event.key() == Qt.Key.Key_Up else -1
+        index = next_history_index(self.items, self.index, direction, self.draft)
+        if index != self.index:
+            self.index = index
+            self.syncing = True
+            try:
+                self.combo.setEditText(self.draft if index == -1 else self.items[index])
+                self.combo.lineEdit().end(False)
+            finally:
+                self.syncing = False
+        return True
+
+
 class DocumentSearch(QObject):
     updated = Signal()
     paint_requested = Signal()
     activated = Signal()
 
-    def __init__(self, editor, *, qt: bool):
+    def __init__(self, editor, *, qt: bool, count_label: QLabel | None = None):
         super().__init__(editor)
         self.editor = editor
         self.doc = editor.document()
         self.qt = qt
+        self._count_label = count_label
+        self._current_match: tuple[int, int] | None = None
+        self._cursor_line = QTextEdit.ExtraSelection()
+        self._cursor_line.format.setProperty(QTextFormat.Property.FullWidthSelection, True)
+        self.updated.connect(self._update_count)
         self.matches = []
         self.limited = False
         self.error = ""
@@ -101,9 +147,60 @@ class DocumentSearch(QObject):
         if not self._paint_timer.isActive():
             self._paint_timer.start(0)
 
+    def reset_navigation(self) -> None:
+        self._current_match = None
+        self._update_count()
+
+    def _current_index(self) -> int | None:
+        # 使用原匹配区间恢复位置，增量更新和截断后下标可能变化。
+        if self._current_match is not None:
+            index = bisect_left(self.matches, self._current_match)
+            if index < len(self.matches) and self.matches[index] == self._current_match:
+                return index
+            self._current_match = None
+        return None
+
+    def jump(self, direction: int) -> None:
+        if not self.matches:
+            self.reset_navigation()
+            return
+        index = self._current_index()
+        # 首次无论按上一条还是下一条，都定位到最后一条匹配。
+        index = len(self.matches) - 1 if index is None else (index + direction) % len(self.matches)
+        self._current_match = self.matches[index]
+        start, end = self._current_match
+        cursor = self.editor.textCursor()
+        cursor.setPosition(start)
+        cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+        self.editor.setTextCursor(cursor)
+        if isinstance(self.editor, QPlainTextEdit):
+            self.editor.centerCursor()
+        else:
+            self.editor.ensureCursorVisible()
+        self._update_count()
+
+    def _update_count(self) -> None:
+        index = self._current_index()
+        label = self._count_label
+        if label is None:
+            return
+        if self.error:
+            label.setText("[正则错误]")
+            label.setToolTip(self.error)
+            return
+        suffix = "+" if self.limited else ""
+        current = str(index + 1) if index is not None else "-"
+        total = len(self.matches)
+        label.setText("[搜索中…]" if self.updating and not total else f"[{current}/{total}{suffix}]")
+        label.setToolTip(
+            "已达上限，仅保留最近的匹配" if self.limited else
+            ("正在更新匹配…" if self.updating else "")
+        )
+
     def clear(self):
         self._refresh.stop()
         self._step_timer.stop()
+        self._current_match = None
         self._task = None
         self._key = None
         self._pattern = None
@@ -323,6 +420,20 @@ class DocumentSearch(QObject):
     @property
     def updating(self):
         return self.busy or (self._key is not None and self._dirty is not None and not self.error)
+
+    def apply_highlights(self, color, line_color) -> None:
+        """合并可见的匹配和当前行，避免两次 setExtraSelections 互相覆盖。"""
+        selections = self.selections(color)
+        if self.editor.hasFocus():
+            cursor = self.editor.textCursor()
+            if cursor.block().isValid():
+                line_color.setAlpha(40)
+                self._cursor_line.format.setBackground(line_color)
+                cursor.movePosition(QTextCursor.MoveOperation.StartOfBlock)
+                cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock, QTextCursor.MoveMode.KeepAnchor)
+                self._cursor_line.cursor = cursor
+                selections.append(self._cursor_line)
+        self.editor.setExtraSelections(selections)
 
     def selections(self, color):
         if not self.matches or not self.editor.isVisible():

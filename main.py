@@ -91,11 +91,6 @@ def _run_app() -> int:
     # 加载发送回显开关状态
     if config.tx_echo_enabled:
         win.config_panel.tx_echo_chk.setChecked(True)
-    # 同步主题菜单文本标记
-    win._sync_theme_menu_marker(theme)
-    # 同步编码菜单文本标记
-    enc = config.encoding
-    win._sync_encoding_menu_marker(enc)
     # QPlainTextEdit/QTextEdit 需显式字体（stylesheet 不控制富文本引擎）
     win._apply_display_fonts(config.font_size)
     win.show()

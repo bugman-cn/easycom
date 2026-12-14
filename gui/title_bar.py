@@ -108,6 +108,23 @@ class _DotButton(QPushButton):
         painter.end()
 
 
+class ChoiceMenu(QMenu):
+    """标题栏中的单选菜单，保留原有的圆点文本标记。"""
+
+    def __init__(self, title: str, parent: QWidget, choices: dict, current, on_select) -> None:
+        super().__init__(title, parent)
+        self._labels = choices
+        for value, label in choices.items():
+            self.addAction(label).setData(value)
+        self.triggered.connect(lambda action: on_select(action.data()))
+        self.set_current(current)
+
+    def set_current(self, value) -> None:
+        for action in self.actions():
+            key = action.data()
+            action.setText(f"{'●' if key == value else '○'} {self._labels[key]}")
+
+
 class TitleBar(QWidget):
     def __init__(self, parent: QWidget, title: str = "") -> None:
         super().__init__(parent)

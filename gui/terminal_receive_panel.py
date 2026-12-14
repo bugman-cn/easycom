@@ -1,8 +1,6 @@
 """终端接收面板：CSI 终端仿真接收区，可直敲输入，布局对齐普通接收区。"""
 from __future__ import annotations
 
-from bisect import bisect_left
-
 import codecs
 import re
 from functools import lru_cache
@@ -10,7 +8,7 @@ from pathlib import Path
 from time import perf_counter
 
 from PySide6.QtCore import QElapsedTimer, QEvent, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QKeyEvent, QKeySequence, QPainterPath, QRegion, QShortcut, QTextCharFormat, QTextCursor, QTextFormat
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QKeyEvent, QKeySequence, QPainterPath, QRegion, QShortcut, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -57,7 +55,7 @@ from config.runtime import (
 from config.theme import THEME_COLORS
 from config.ui import DEFAULT_DISPLAY_FONT_SIZE_PT, EMOJI_BUTTON_TEXTS
 from gui.emoji_button import DoubleClickEmojiButton, EmojiButton
-from gui.document_search import DocumentSearch, next_history_index, sync_search_history
+from gui.document_search import DocumentSearch, SearchHistoryNavigation
 from gui.line_number_gutter import LineNumberGutter
 from gui.rounded_scroll_bar import RoundedScrollBar, configure_combo_popup
 from gui.selection_counter import SelectionCounter
@@ -117,18 +115,6 @@ class TerminalReceivePanel(QWidget):
         self._suppress_scroll_signal = False
         self._decoder_encoding = config.encoding
         self._decoder = codecs.getincrementaldecoder(config.encoding)(errors="replace")
-        self._hist_nav_index: int | None = -1
-        self._hist_draft: str = ""
-        self._syncing_search_text = False
-        self._search_history: list[str] = []
-        self._search_extras: list[QTextEdit.ExtraSelection] = []
-        self._search_matches: list[tuple[int, int]] = []
-        self._search_nav_index: int = -1
-        self._search_nav_activated = False
-        self._cursor_line_sel = QTextEdit.ExtraSelection()
-        self._cursor_line_sel.format.setBackground(QColor(THEME_COLORS[config.theme]["cursor_line_selection"]))
-        self._cursor_line_sel.format.setProperty(QTextFormat.Property.FullWidthSelection, True)
-
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
         self._search_timer.setInterval(SEARCH_DEBOUNCE_INTERVAL_MS)
@@ -204,8 +190,8 @@ class TerminalReceivePanel(QWidget):
         self._edit.viewport().setMouseTracking(True)
         self._edit.installEventFilter(self)
         self._edit.viewport().installEventFilter(self)
-        self._search = DocumentSearch(self._edit, qt=False)
-        self._search.updated.connect(self._on_search_results)
+        self._search = DocumentSearch(self._edit, qt=False, count_label=self._search_count_lbl)
+        self._search.updated.connect(self._render_search_highlights)
         self._search.paint_requested.connect(self._render_search_highlights)
         self._search.activated.connect(self._highlight_terminal_search)
         self._find_shortcut = QShortcut(QKeySequence.StandardKey.Find, self)
@@ -225,9 +211,11 @@ class TerminalReceivePanel(QWidget):
         text = self._selected_terminal_text or self._edit.textCursor().selectedText()
         if text:
             self._search_btn.setChecked(True)
-            self._hist_nav_index = -1
-            self._set_search_text(text)
-            self._highlight_terminal_search()
+            self._search_history.reset(text)
+            self._search_input.setText(text)
+            self._search_input.end(False)
+            self._search.reset_navigation()
+            self._search_timer.start()
             self._search_input.setFocus()
             self._search_input.selectAll()
             return
@@ -361,6 +349,7 @@ class TerminalReceivePanel(QWidget):
         self._search_input.setPlaceholderText("检索终端文本…")
         self._search_input.setClearButtonEnabled(True)
         self._search_input.installEventFilter(self)
+        self._search_history = SearchHistoryNavigation(self._search_combo)
         self._search_input.textChanged.connect(self._on_search_text_changed)
         self._search_input.returnPressed.connect(self._commit_search_history)
         self._search_combo.activated.connect(lambda _: self._commit_search_history())
@@ -368,12 +357,12 @@ class TerminalReceivePanel(QWidget):
 
         self._search_prev_btn = EmojiButton(EMOJI_BUTTON_TEXTS["search_prev"], size=search_h)
         self._search_prev_btn.setToolTip("上一条匹配")
-        self._search_prev_btn.clicked.connect(self._on_search_prev_match)
+        self._search_prev_btn.clicked.connect(lambda: self._search.jump(-1))
         sr.addWidget(self._search_prev_btn, alignment=Qt.AlignmentFlag.AlignVCenter)
 
         self._search_next_btn = EmojiButton(EMOJI_BUTTON_TEXTS["search_next"], size=search_h)
         self._search_next_btn.setToolTip("下一条匹配")
-        self._search_next_btn.clicked.connect(self._on_search_next_match)
+        self._search_next_btn.clicked.connect(lambda: self._search.jump(1))
         sr.addWidget(self._search_next_btn, alignment=Qt.AlignmentFlag.AlignVCenter)
 
         clear_hist_btn = DoubleClickEmojiButton(EMOJI_BUTTON_TEXTS["clear"], size=search_h)
@@ -411,53 +400,23 @@ class TerminalReceivePanel(QWidget):
             self._search.clear()
         self._search_wrap.setVisible(visible)
         if visible:
-            self._reset_search_nav_state()
+            self._search.reset_navigation()
             self._search_input.setFocus()
             self._highlight_terminal_search()
         else:
             self._search_timer.stop()
-            self._search_extras = []
-            self._search_matches = []
-            self._reset_search_nav_state()
-            self._apply_all_highlights([])
-            self._update_search_count_label(0)
         self.updateGeometry()
         sb = self._edit.verticalScrollBar()
         QTimer.singleShot(0, lambda: sb.setValue(sb.maximum()))
 
     def _on_search_text_changed(self, text: str) -> None:
-        if not self._syncing_search_text:
-            self._hist_nav_index = -1
-            self._hist_draft = text.strip()
+        if not self._search_history.syncing:
+            self._search_history.reset(text.strip())
+        self._on_search_options_changed()
+
+    def _on_search_options_changed(self) -> None:
         if hasattr(self, "_search"):
             self._search.clear()
-        self._reset_search_nav_state()
-        self._search_timer.start()
-
-    def _reset_search_nav_state(self) -> None:
-        self._search_nav_index = -1
-        self._search_nav_activated = False
-
-    def _update_search_count_label(self, total: int) -> None:
-        search = getattr(self, "_search", None)
-        if search and search.error:
-            self._search_count_lbl.setText("[正则错误]")
-            self._search_count_lbl.setToolTip(search.error)
-            return
-        suffix = "+" if search and search.limited else ""
-        current = str(self._search_nav_index + 1) if self._search_nav_activated and 0 <= self._search_nav_index < total else "-"
-        self._search_count_lbl.setText(
-            "[搜索中…]" if search and search.updating and total == 0 else f"[{current}/{total}{suffix}]"
-        )
-        self._search_count_lbl.setToolTip(
-            "已达上限，仅保留最近的匹配" if suffix else
-            ("正在更新匹配…" if search and search.updating else "")
-        )
-
-    def _on_search_options_changed(self, _checked: bool) -> None:
-        if hasattr(self, "_search"):
-            self._search.clear()
-        self._reset_search_nav_state()
         self._search_timer.start()
 
     def _update_cursor_line_highlight(self) -> None:
@@ -486,77 +445,15 @@ class TerminalReceivePanel(QWidget):
             lh,
         )
 
-    def _apply_all_highlights(self, search_selections: list[QTextEdit.ExtraSelection]) -> None:
-        all_sel = list(search_selections)
-        if self._edit.hasFocus():
-            cur = self._edit.textCursor()
-            if cur.block().isValid():
-                hc = self.palette().highlight().color()
-                hc.setAlpha(40)
-                self._cursor_line_sel.format.setBackground(hc)
-                line_cur = QTextCursor(cur)
-                line_cur.movePosition(QTextCursor.MoveOperation.StartOfBlock)
-                line_cur.movePosition(
-                    QTextCursor.MoveOperation.EndOfBlock,
-                    QTextCursor.MoveMode.KeepAnchor,
-                )
-                self._cursor_line_sel.cursor = line_cur
-                all_sel.append(self._cursor_line_sel)
-        self._edit.setExtraSelections(all_sel)
-
-    def _on_search_prev_match(self) -> None:
-        self._jump_search_match(-1)
-
-    def _on_search_next_match(self) -> None:
-        self._jump_search_match(1)
-
-    def _jump_search_match(self, direction: int) -> None:
-        total = len(self._search_matches)
-        if total <= 0:
-            self._reset_search_nav_state()
-            self._update_search_count_label(0)
-            return
-        if not self._search_nav_activated:
-            # 首次跳转统一定位到最后一条
-            self._search_nav_index = total - 1
-            self._search_nav_activated = True
-        else:
-            self._search_nav_index = (self._search_nav_index + direction) % total
-        self._focus_search_match(self._search_nav_index)
-        self._update_search_count_label(total)
-
-    def _focus_search_match(self, index: int) -> None:
-        if not (0 <= index < len(self._search_matches)):
-            return
-        start, end = self._search_matches[index]
-        cursor = self._edit.textCursor()
-        cursor.setPosition(start)
-        cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
-        self._edit.setTextCursor(cursor)
-        self._edit.ensureCursorVisible()
-
     def _commit_search_history(self) -> None:
         text = self._search_input.text().strip()
         if not text:
             return
-        self._hist_nav_index = -1
+        self._search_history.reset(text)
         search_history.add(text)
 
     def refresh_search_history(self) -> None:
-        search_history.load_into(self._search_history)
-        self._hist_nav_index = sync_search_history(
-            self._search_combo, self._search_history, self._hist_nav_index
-        )
-
-    def _set_search_text(self, text: str) -> None:
-        self._syncing_search_text = True
-        try:
-            self._search_input.setText(text)
-            self._search_input.setCursorPosition(len(text))
-        finally:
-            self._syncing_search_text = False
-        self._reset_search_nav_state()
-        self._search_timer.start()
+        self._search_history.refresh(search_history.items)
 
     def _update_search_color_btn(self) -> None:
         """刷新颜色按钮样式，含透明度效果。"""
@@ -598,10 +495,7 @@ class TerminalReceivePanel(QWidget):
 
     def _clear_search_history(self) -> None:
         search_history.clear()
-        self._search_extras = []
-        self._search_matches = []
-        self._reset_search_nav_state()
-        self._update_search_count_label(0)
+        self._search_history.reset()
         self._search_input.clear()
 
     def _highlight_terminal_search(self) -> None:
@@ -614,24 +508,7 @@ class TerminalReceivePanel(QWidget):
     def _render_search_highlights(self) -> None:
         if not hasattr(self, "_search"):
             return
-        self._search_extras = self._search.selections(self._terminal_search_color())
-        self._apply_all_highlights(self._search_extras)
-
-    def _on_search_results(self) -> None:
-        previous = None
-        if self._search_nav_activated and 0 <= self._search_nav_index < len(self._search_matches):
-            previous = self._search_matches[self._search_nav_index]
-        self._search_matches = self._search.matches
-        if previous is not None:
-            index = bisect_left(self._search_matches, previous)
-            if index < len(self._search_matches) and self._search_matches[index] == previous:
-                self._search_nav_index = index
-            else:
-                self._reset_search_nav_state()
-        elif not self._search_matches:
-            self._reset_search_nav_state()
-        self._update_search_count_label(len(self._search_matches))
-        self._render_search_highlights()
+        self._search.apply_highlights(self._terminal_search_color(), self.palette().highlight().color())
 
     def _terminal_search_color(self) -> QColor:
         color = QColor(config.search_color_dark if config.theme == "dark" else config.search_color_light)
@@ -673,8 +550,7 @@ class TerminalReceivePanel(QWidget):
         self._reset_line_click()
         self._reset_stream()
         self._edit.clear()
-        self._search_extras = []
-        self._apply_all_highlights([])
+        self._render_search_highlights()
         self._term_cursor_pos = 0
 
     def _reset_stream(self) -> None:
@@ -1178,26 +1054,9 @@ class TerminalReceivePanel(QWidget):
                 if key_event.key() == Qt.Key.Key_Escape:
                     self._search_btn.setChecked(False)
                     return True
-                if not self._search_combo.view().isVisible():
-                    if key_event.key() == Qt.Key.Key_Up:
-                        self._search_hist_nav(1)
-                        return True
-                    if key_event.key() == Qt.Key.Key_Down:
-                        self._search_hist_nav(-1)
-                        return True
             return False
 
         return super().eventFilter(obj, event)
-
-    def _search_hist_nav(self, direction: int) -> None:
-        items = self._search_history
-        if self._hist_nav_index == -1:
-            self._hist_draft = self._search_input.text()
-        new_idx = next_history_index(items, self._hist_nav_index, direction, self._hist_draft)
-        if new_idx == self._hist_nav_index:
-            return
-        self._hist_nav_index = new_idx
-        self._set_search_text(self._hist_draft if new_idx == -1 else items[new_idx])
 
     def _apply_extra_sel(self, start: int, end: int) -> None:
         if start == end:

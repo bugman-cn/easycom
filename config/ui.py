@@ -11,6 +11,7 @@ EXT_CMD_NOTE_FONT_SIZE_PT = 10
 FONT_SIZE_MIN_PT = 8
 FONT_SIZE_MAX_PT = 48
 
+ECHO_NEWLINE_ICON = "⤶"
 EMOJI_BUTTON_TEXTS: dict[str, str] = {
     "cfg_add": "➕", "cfg_del": "✖", "row_add": "➕", "hex_mode": "📄", "crlf_mode": "🔚",
     "row_delete": "✖", "search_case": "Aa", "search_word": "W", "search_regex": ".*",
