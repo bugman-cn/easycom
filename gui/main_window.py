@@ -37,7 +37,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from config.app_config import config, rx_color_hilight, get_config_dir, get_runtime_root_dir, watch_shared_data
+from config.app_config import (
+    config, flush_pending_histories, get_config_dir, get_runtime_root_dir, rx_color_hilight,
+    set_persistence_paused, watch_shared_data,
+)
 from config.runtime import (
     ANIMATION_ENABLED,
     AUTO_RECONNECT_INTERVAL_MS,
@@ -174,6 +177,7 @@ class MainWindow(QMainWindow):
             | Qt.WindowType.WindowMinimizeButtonHint
         )
         self._enable_native_resize_frame()
+        self._confirming_close = False
         self._reset_defaults = False  # ponytail: 恢复默认时跳过关闭保存，避免覆写已删除的 gen/
         self._restart_after_reset = False
         self._set_keep_awake(config.keep_awake)
@@ -1070,7 +1074,7 @@ class MainWindow(QMainWindow):
         self.worker.received_ready.connect(self._schedule_rx_drain)
         self.worker.sent.connect(self.status_bar.add_tx)
         self.worker.echo_requested.connect(self._on_tx_echo)
-        self.send_panel.set_auto_send_ready(self.worker.tx_idle)
+        self.send_panel.set_auto_send_ready(lambda: not self._confirming_close and self.worker.tx_idle())
         self.worker.state_changed.connect(self._on_state_changed)
 
         self.send_panel.send_clicked.connect(self._on_send_clicked)
@@ -1390,8 +1394,59 @@ class MainWindow(QMainWindow):
         return super().eventFilter(watched, event)
 
     # ---------- 关闭清理 ----------
+    def _pause_auto_saves(self, paused: bool) -> None:
+        set_persistence_paused(paused)
+        self.ext_cmd_panel.set_persistence_paused(paused)
+
+    def _confirm_close_edits(self) -> bool:
+        """关闭串口前先保存。若取消，原来的连接和定时发送仍可继续。"""
+        self._confirming_close = True
+        accepted = False
+        # 确认框会运行嵌套事件循环，先停重试，再显式提交。放弃后一直保持暂停直到退出。
+        self._pause_auto_saves(True)
+        try:
+            self.receive_panel._flush_history_save()
+            self.config_panel.flush_pending_note()
+            self._save_splitter_ratio()
+            self._save_window_state()
+            unsaved = []
+            if not config.flush_pending(timeout=0.015):
+                unsaved.append("应用设置")
+            if not flush_pending_histories():
+                unsaved.append("历史记录")
+            if not self.ext_cmd_panel.flush_pending():
+                unsaved.append("扩展命令")
+            if unsaved:
+                answer = QMessageBox.warning(
+                    self, "保存失败", f"{'、'.join(unsaved)}未能保存。要放弃未保存的修改并关闭窗口吗？",
+                    QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
+                    QMessageBox.StandardButton.Cancel,
+                )
+                accepted = answer == QMessageBox.StandardButton.Discard
+            else:
+                accepted = True
+            return accepted
+        except Exception as exc:
+            diagnostics.event(logging.ERROR, "关闭前保存异常", exc_info=True)
+            QMessageBox.warning(self, "保存失败", str(exc))
+            return False
+        finally:
+            self._confirming_close = False
+            if not accepted:
+                self._pause_auto_saves(False)
+
     def closeEvent(self, event) -> None:
+        if self._confirming_close:
+            event.ignore()
+            return
         first_request = not self._closing
+        if first_request and self._reset_defaults:
+            self._pause_auto_saves(True)
+        if first_request and not self._reset_defaults and not self._confirm_close_edits():
+            if self._update_dialog:
+                self._update_dialog.installing = False
+            event.ignore()
+            return
         self._closing = True
         self._pending_reconfigure = None
         self._stop_auto_reconnect()
@@ -1400,37 +1455,24 @@ class MainWindow(QMainWindow):
             self._serial_stop_started = time.monotonic()
             self.worker.close(timeout_ms=0)
         if not self._connection_drained():
+            # 数据已经提交，等待异步关闭时不再接受新的编辑。
+            self.centralWidget().setEnabled(False)
             self.config_panel.set_transition_active(True)
             self.status_bar.set_connected(False, "正在等待串口线程结束…", "")
             self._lifecycle_timer.start()
             event.ignore()
             return
         self._lifecycle_timer.stop()
+        self.centralWidget().setEnabled(True)
         try:
             self._set_keep_awake(False)
-            self.send_panel.stop_timer()
-            if not self._reset_defaults:
-                self.receive_panel._flush_history_save()
-                self.config_panel.flush_pending_note()
-                if not self.ext_cmd_panel.flush_pending():
-                    answer = QMessageBox.warning(
-                        self, "保存失败", "扩展命令未能保存。要放弃未保存的修改并关闭窗口吗？",
-                        QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
-                        QMessageBox.StandardButton.Cancel,
-                    )
-                    if answer != QMessageBox.StandardButton.Discard:
-                        if self._update_dialog:
-                            self._update_dialog.installing = False
-                        self._closing = False
-                        self._rx_drain_timer.start()
-                        event.ignore()
-                        return
         except Exception as e:
             diagnostics.event(logging.ERROR, "关闭清理异常", exc_info=True)
             QMessageBox.warning(self, "关闭异常", str(e))
             if self._update_dialog and self._update_dialog.installing:
                 self._update_dialog.installing = False
                 self._closing = False
+                self._pause_auto_saves(False)
                 self._rx_drain_timer.start()
                 event.ignore()
                 return
@@ -1450,14 +1492,13 @@ class MainWindow(QMainWindow):
                 diagnostics.event(logging.ERROR, "恢复默认失败", exc_info=True)
                 self._reset_defaults = False
                 self._closing = False
+                self._pause_auto_saves(False)
                 QMessageBox.warning(self, "恢复默认失败", str(exc))
                 event.ignore()
                 return
             QProcess.startDetached(sys.executable, sys.argv)
             super().closeEvent(event)
             return
-        self._save_splitter_ratio()
-        self._save_window_state()
         if self._update_dialog:
             if self._update_dialog.installing:
                 try:
@@ -1465,6 +1506,7 @@ class MainWindow(QMainWindow):
                 except (OSError, ValueError) as exc:
                     self._update_dialog.installing = False
                     self._closing = False
+                    self._pause_auto_saves(False)
                     self._rx_drain_timer.start()
                     QMessageBox.warning(self, "无法启动更新", str(exc))
                     event.ignore()

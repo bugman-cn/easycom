@@ -9,6 +9,7 @@
 当前选中配置ID 记忆在 index.json 的 current 字段
 """
 import logging
+from contextlib import nullcontext
 from math import ceil
 from uuid import uuid4
 
@@ -67,11 +68,14 @@ class _CommandPreview(QTextEdit):
         self._editor: QLineEdit | None = None
         self._delay = QTimer(self, singleShot=True, interval=EMOJI_POPUP_DELAY_MS)
         self._delay.timeout.connect(self._refresh)
+        self._shown_text = ""
+        self._reposition_timer = QTimer(self, singleShot=True)
+        self._reposition_timer.timeout.connect(self.reposition)
 
     def eventFilter(self, watched, event) -> bool:
         if not isinstance(watched, QLineEdit):
             if event.type() == QEvent.Type.LayoutRequest and watched is self.parentWidget()._rows_container:
-                QTimer.singleShot(0, self.reposition)
+                self.schedule_reposition()
             return super().eventFilter(watched, event)
         kind = event.type()
         if kind == QEvent.Type.Enter:
@@ -89,11 +93,16 @@ class _CommandPreview(QTextEdit):
 
     def _stop(self) -> None:
         self._delay.stop()
+        self._reposition_timer.stop()
         if self._editor is not None:
             self._editor.textChanged.disconnect(self._refresh)
             self._editor.cursorPositionChanged.disconnect(self._follow_cursor)
             self._editor = None
         self.hide()
+
+    def schedule_reposition(self) -> None:
+        if self._editor is not None and not self._reposition_timer.isActive():
+            self._reposition_timer.start(0)
 
     def reposition(self) -> None:
         """滚动、重排后即使鼠标没动，也不要在原位置留下过期内容。"""
@@ -108,7 +117,8 @@ class _CommandPreview(QTextEdit):
         editor = self._editor
         if editor is None or self._delay.isActive():
             return
-        if not editor.isVisible() or not editor.text():
+        text = editor.text()
+        if not editor.isVisible() or not text:
             self.hide()
             return
         row = editor.parentWidget()
@@ -116,9 +126,14 @@ class _CommandPreview(QTextEdit):
         pos = row.mapTo(panel, QPoint())
         above = pos.y() - TOOLTIP_EDGE_GAP_PX
         below = panel.height() - pos.y() - row.height() - TOOLTIP_EDGE_GAP_PX
-        self.setFixedWidth(row.width())
-        self.setPlainText(editor.text())
-        self.show()
+        # 滚动、布局和光标更新不改变正文。宽度与字体变化仍由 Qt 重新排版。
+        if self.width() != row.width():
+            self.setFixedWidth(row.width())
+        if text != self._shown_text:
+            self.setPlainText(text)
+            self._shown_text = text
+        if self.isHidden():
+            self.show()
         self.raise_()
         # 使用实际排版高度，包含中英文、连续 HEX 和 emoji 的自动换行。
         height = ceil(self.document().size().height()) + self.height() - self.viewport().height()
@@ -304,6 +319,8 @@ class ExtCmdPanel(QWidget):
         self._drag_source_row: dict | None = None
         self._drag_target_slot: int | None = None
         self._drag_line: QFrame | None = None
+        self._persistence_paused = False
+        self._deferred_save = False
         self._save_timer = QTimer(self)
         self._save_timer.setSingleShot(True)
         self._save_timer.timeout.connect(self._do_save_config)
@@ -315,7 +332,7 @@ class ExtCmdPanel(QWidget):
         self._load_timer.timeout.connect(self._load_next_row)
         self._build_ui()
         self._preview = _CommandPreview(self)
-        self._scroll.verticalScrollBar().valueChanged.connect(self._preview.reposition)
+        self._scroll.verticalScrollBar().valueChanged.connect(self._preview.schedule_reposition)
         self._rows_container.installEventFilter(self._preview)
 
     def ensure_loaded(self) -> None:
@@ -360,7 +377,9 @@ class ExtCmdPanel(QWidget):
         self._cfg_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         configure_combo_popup(self._cfg_combo)
         self._cfg_combo.setStyleSheet(f"QComboBox {{ font-family: {display_font_css}; }}")
-        self._cfg_combo.lineEdit().editingFinished.connect(self._on_combo_edit_finished)
+        self._cfg_combo.lineEdit().editingFinished.connect(
+            lambda: not self._persistence_paused and self._on_combo_edit_finished()
+        )
         self._cfg_combo.currentIndexChanged.connect(self._on_combo_changed)
         cfg_row.addWidget(self._cfg_combo, stretch=1)
 
@@ -437,7 +456,7 @@ class ExtCmdPanel(QWidget):
         """只读刷新。未展开过的面板首次打开时直接加载最新数据。"""
         if not self._configs:
             return
-        if self._loading or self._drag_source_row is not None:
+        if self._persistence_paused or self._loading or self._drag_source_row is not None:
             self._sync_pending = True
             return
         try:
@@ -467,7 +486,7 @@ class ExtCmdPanel(QWidget):
             self._save_timer.stop()
             self._full_snapshot = None
             self._begin_async_config_load(items)
-        elif not self._save_timer.isActive() and self._loaded:
+        elif not self._deferred_save and not self._save_timer.isActive() and self._loaded:
             # 未提交的本地输入在保存时与磁盘数据合并，不在此处覆盖。
             items = self._store.read_rows(self._current_id)
             if self._full_snapshot is not None:
@@ -483,7 +502,9 @@ class ExtCmdPanel(QWidget):
         cursor = edit.cursorPosition()
         combo = self._cfg_combo
         # 按配置 ID 增删候选，避免 clear() 清空正在编辑的名称及其撤销栈。
-        with QSignalBlocker(combo):
+        # 删除当前项之前的候选也会让 QComboBox 重设编辑器、清空撤销栈。
+        # 草稿存在时让持久模型索引跟随增删，最后只重置下拉视图。
+        with QSignalBlocker(combo), (QSignalBlocker(combo.model()) if draft is not None else nullcontext()):
             ids = {c["id"] for c in self._configs}
             for i in reversed(range(combo.count())):
                 if combo.itemData(i) not in ids:
@@ -493,17 +514,15 @@ class ExtCmdPanel(QWidget):
                 if combo.itemData(i) != item["id"]:
                     combo.insertItem(i, label, item["id"])
                 elif combo.itemText(i) != label:
-                    if draft is not None and i == combo.currentIndex():
-                        with QSignalBlocker(combo.model()):
-                            combo.setItemText(i, label)
-                    else:
-                        combo.setItemText(i, label)
+                    combo.setItemText(i, label)
             if combo.currentIndex() != self._current_idx:
                 combo.setCurrentIndex(self._current_idx)
             if draft is not None and edit.text() != draft:
                 edit.setText(draft)
                 edit.setModified(True)
                 edit.setCursorPosition(cursor)
+        if draft is not None:
+            combo.view().reset()
         self._update_cfg_buttons()
 
     def _on_combo_changed(self, index: int) -> None:
@@ -618,11 +637,23 @@ class ExtCmdPanel(QWidget):
         self._set_loading_ui(False)
         self._finish_config_load()
 
+    def set_persistence_paused(self, paused: bool) -> None:
+        self._persistence_paused = paused
+        if paused:
+            self._deferred_save |= self._save_timer.isActive()
+            self._save_timer.stop()
+        else:
+            if self._deferred_save:
+                self._deferred_save = False
+                self._schedule_save()
+            self._resume_sync()
+
     def flush_pending(self) -> bool:
         """在切换配置或关闭窗口前提交防抖期间的编辑。"""
         if not self._on_combo_edit_finished():
             return False
-        if self._save_timer.isActive() or self._full_snapshot is not None:
+        if self._deferred_save or self._save_timer.isActive() or self._full_snapshot is not None:
+            self._deferred_save = False
             self._save_timer.stop()
             return self._do_save_config()
         return True
@@ -648,9 +679,14 @@ class ExtCmdPanel(QWidget):
                     "已保留当前窗口的编辑。请在任一窗口删除多余命令，腾出空间后将自动重试。",
                 )
             return False
-        except (OSError, ValueError):
-            diagnostics.event(logging.WARNING, "扩展命令保存失败", key="cmd.save", exc_info=True)
-            self._save_timer.start(500)
+        except (OSError, ValueError) as exc:
+            busy = isinstance(exc, BlockingIOError)
+            if not busy:
+                diagnostics.event(logging.WARNING, "扩展命令保存失败", key="cmd.save", exc_info=True)
+            if self._persistence_paused:
+                self._deferred_save = True
+            else:
+                self._save_timer.start(50 if busy else 500)
             return False
         self._full_snapshot = None
         if items is None:
@@ -658,6 +694,9 @@ class ExtCmdPanel(QWidget):
         elif items == edited:
             self._snapshot = items
         elif self._drag_source_row is not None:
+            # 已经提交的本地字段不应在松手时再次覆盖远端修改。
+            # 此刻界面尚未合入远端新增行，必须以本地可见值为基线。
+            self._snapshot = edited
             self._sync_pending = True
         else:
             self._apply_rows(items)
@@ -665,7 +704,9 @@ class ExtCmdPanel(QWidget):
 
     def _schedule_save(self) -> None:
         # 持续输入也按固定间隔提交，不等待用户停下。
-        if self._loaded and not self._save_timer.isActive():
+        if self._persistence_paused:
+            self._deferred_save = True
+        elif self._loaded and not self._save_timer.isActive():
             self._save_timer.start(self.SAVE_INTERVAL_MS)
 
     def _apply_rows(self, items: list[dict]) -> None:
@@ -696,7 +737,7 @@ class ExtCmdPanel(QWidget):
         self._renumber()
         self._update_add_row_btn()
         self._update_del_buttons()
-        QTimer.singleShot(0, self._preview.reposition)
+        self._preview.schedule_reposition()
 
     # ---------- 命令行控件 ----------
     @staticmethod
@@ -1139,16 +1180,12 @@ class ExtCmdPanel(QWidget):
     def showEvent(self, event) -> None:
         super().showEvent(event)
         QTimer.singleShot(0, self._nudge_scroll)
-        QTimer.singleShot(0, self._update_all_row_ghosts)
+        self._ghost_refresh_timer.start(0)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        QTimer.singleShot(0, self._update_all_row_ghosts)
-        QTimer.singleShot(0, self._preview.reposition)
-
-    def _update_all_row_ghosts(self) -> None:
-        for row in self._rows:
-            self._update_row_crlf_ghost(row)
+        self._ghost_refresh_timer.start(0)
+        self._preview.schedule_reposition()
 
     # ---------- 字体 ----------
     def set_display_font(self, family: str, size: int) -> None:

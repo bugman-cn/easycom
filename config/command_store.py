@@ -46,7 +46,9 @@ def _merge_rows(base: list[dict], edited: list[dict], latest: list[dict]) -> lis
             merged[key] = item
 
     # 仅在本窗口拖动排序时采用本地顺序，保留另一窗口新增的命令。
-    if [k for k in original if k in local] != [k for k in local if k in original]:
+    # 默认顺序是保留下来的旧行加上末尾新行。新行也可能在首次保存前被拖动。
+    default_order = [k for k in original if k in local] + [k for k in local if k not in original]
+    if list(local) != default_order:
         ordered = [merged[k] for k in local if k in merged]
         return ordered + [row for k, row in merged.items() if k not in local]
     return list(merged.values())
@@ -62,18 +64,23 @@ class CommandStore:
         try:
             data = json.loads(self._index.read_text(encoding="utf-8"))
         except FileNotFoundError:
-            data = {}
+            # 索引丢失时不能把已有命令当成新建配置覆盖。
+            if any(self._dir.glob("cmd_*.json")):
+                raise ValueError("command index missing") from None
+            return {"current": 1, "files": [{"id": 1, "note": ""}]}
         files = data.get("files") if isinstance(data, dict) else None
         if not isinstance(files, list) or not files:
-            return {"current": 1, "files": [{"id": 1, "note": ""}]}
+            raise ValueError("invalid command index")
+        seen = set()
         for item in files:
-            if not isinstance(item, dict) or not isinstance(item.get("id", 1), int):
-                raise ValueError("invalid command config")
-            item.setdefault("id", 1)
+            cid = item.get("id") if isinstance(item, dict) else None
+            if type(cid) is not int or cid < 1 or cid in seen:
+                raise ValueError("invalid or duplicate command config id")
+            seen.add(cid)
             item.setdefault("note", "")
             if not isinstance(item["note"], str):
                 raise ValueError("invalid command note")
-        if not isinstance(data.get("next_id", 1), int):
+        if type(data.get("next_id", 1)) is not int:
             raise ValueError("invalid next command id")
         if not any(item["id"] == data.get("current") for item in files):
             data["current"] = files[0]["id"]
@@ -85,12 +92,16 @@ class CommandStore:
         # 首次展开只需要读取现有索引，不与正在保存命令的窗口争锁。
         if not add and select is None and remove is None and rename is None and self._index.exists():
             return self.read_index()
-        with json_lock(self._index):
+        with json_lock(self._index, timeout=0.012):
             index = self.read_index()
             files = index["files"]
             ids = [item["id"] for item in files]
             # 不复用删除的编号，避免迟到的写入改到新建配置。
             next_id = max(max(ids) + 1, index.get("next_id", 1))
+            if add or (remove in ids and len(files) == 1):
+                # 先前写索引失败时可能留下孤立命令文件，始终跳过已有文件。
+                while (self._dir / f"cmd_{next_id}.json").exists():
+                    next_id += 1
             if add:
                 if len(files) >= EXT_CMD_MAX_CONFIGS:
                     raise CommandProfilesFullError
@@ -113,9 +124,9 @@ class CommandStore:
                 index["current"] = select
             elif self._index.exists():
                 return index
-            elif not (self._dir / "cmd_1.json").exists():
-                atomic_write_json(self._dir / "cmd_1.json", [])
             atomic_write_json(self._index, index)
+            if not add and not remove and ids == [1] and not (self._dir / "cmd_1.json").exists():
+                atomic_write_json(self._dir / "cmd_1.json", [])
             if remove in ids and not any(item["id"] == remove for item in files):
                 (self._dir / f"cmd_{remove}.json").unlink(missing_ok=True)
             return index
@@ -125,23 +136,23 @@ class CommandStore:
             rows = json.loads((self._dir / f"cmd_{cid}.json").read_text(encoding="utf-8"))
         except FileNotFoundError:
             return []
-        if not isinstance(rows, list):
+        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
             raise ValueError("invalid command list")
         # 旧文件没有行 ID。各窗口在首次保存前也必须为同一行得到相同的标识。
         items = [
-            {"id": item.get("id") or f"legacy-{i}", "text": item.get("text", ""),
+            {"id": item.get("id", f"legacy-{i}"), "text": item.get("text", ""),
              "hex": bool(item.get("hex", False)), "crlf": bool(item.get("crlf", True)),
              "note": item.get("note", "")}
-            for i, item in enumerate(rows) if isinstance(item, dict)
+            for i, item in enumerate(rows)
         ]
         if any(not isinstance(row[key], str) for row in items for key in ("id", "text", "note")):
             raise ValueError("invalid command row")
-        if len({row["id"] for row in items}) != len(items):
+        if any(not row["id"] for row in items) or len({row["id"] for row in items}) != len(items):
             raise ValueError("duplicate command row id")
         return items
 
     def save_rows(self, cid: int, base: list[dict], edited: list[dict]) -> list[dict] | None:
-        with json_lock(self._index):
+        with json_lock(self._index, timeout=0):
             if not any(item["id"] == cid for item in self.read_index()["files"]):
                 return None
             latest = self.read_rows(cid)

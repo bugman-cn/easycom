@@ -167,13 +167,13 @@ class SendPanel(QWidget):
         input_row.addWidget(self._input_wrap)
 
         self.hex_chk = EmojiButton(EMOJI_BUTTON_TEXTS["hex_mode"], checkable=True, icon_size=SIDEBAR_ICON_SIZE)
-        self.hex_chk.toggled.connect(lambda v: setattr(config, "send_hex", v))
+        self.hex_chk.toggled.connect(lambda v: not self._suppress_hex_transform and setattr(config, "send_hex", v))
         self.hex_chk.toggled.connect(self._on_hex_mode_toggled)
         self.hex_chk.toggled.connect(lambda v: self.hex_chk.setToolTip("HEX发送: 启用" if v else "HEX发送: 禁用"))
         self.hex_chk.setToolTip("HEX发送: 禁用")
 
         self.crlf_chk = EmojiButton(EMOJI_BUTTON_TEXTS["crlf_mode"], checkable=True, icon_size=SIDEBAR_ICON_SIZE)
-        self.crlf_chk.toggled.connect(lambda v: setattr(config, "send_crlf", v))
+        self.crlf_chk.toggled.connect(lambda v: not self._suppress_hex_transform and setattr(config, "send_crlf", v))
         self.crlf_chk.toggled.connect(self._reset_history_navigation)
         self.crlf_chk.toggled.connect(lambda _v: self._update_tx_byte_count())
         self.crlf_chk.toggled.connect(lambda _v: self._update_crlf_ghost())
@@ -229,7 +229,7 @@ class SendPanel(QWidget):
     def _on_auto_send(self) -> None:
         # 串口尚未写完时跳过本次定时器触发，避免积压后集中补发。
         if self._auto_send_ready is None or self._auto_send_ready():
-            self._do_send()
+            self._do_send(automatic=True)
 
     def _on_auto_toggled(self, checked: bool) -> None:
         if checked:
@@ -270,7 +270,7 @@ class SendPanel(QWidget):
         self._do_send(flash_on_empty=True)
 
     @Slot()
-    def _do_send(self, flash_on_empty: bool = False) -> None:
+    def _do_send(self, flash_on_empty: bool = False, *, automatic: bool = False) -> None:
         options = (self.hex_chk.isChecked(), self.crlf_chk.isChecked(), config.tx_line_ending, config.tx_encoding)
         hex_on, crlf_on, le, encoding = options
         if self._send_cache is not None and self._send_cache[0] == options:
@@ -300,7 +300,7 @@ class SendPanel(QWidget):
             self._update_tx_byte_count(len(data))
         if data:
             self.send_requested.emit(data, hex_on)
-            tx_history.add(text, hex_on, crlf_on)
+            tx_history.add(text, hex_on, crlf_on, automatic=automatic)
             self._reset_history_navigation()
 
     def _flash_empty_input(self) -> None:
@@ -662,6 +662,7 @@ class SendPanel(QWidget):
             self.crlf_chk.setChecked(entry.get("crlf", False))
         finally:
             self._suppress_hex_transform = False
+        config.save_send_options(self.hex_chk.isChecked(), self.crlf_chk.isChecked())
         self._update_tx_byte_count()
         self._update_selection_count()
         self._update_crlf_ghost()

@@ -105,6 +105,7 @@ class _KeywordGroup(QGroupBox):
         super().__init__(parent._group_layout.parentWidget())
         self._dialog = parent
         self._number = 1
+        self._source = group
         self._color = group["color"]
         self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         root = QVBoxLayout(self)
@@ -189,6 +190,7 @@ class _KeywordGroup(QGroupBox):
 
     def group(self) -> dict:
         return {
+            **self._source,
             "color": self._color,
             "texts": [text.strip() for text in self.text_edit.toPlainText().splitlines() if text.strip()],
             "case_sensitive": self.case_btn.isChecked(),
@@ -233,6 +235,10 @@ class KeywordConfigDialog(ThemedDialog):
 
         initial = groups or [RxColorHighlight.default_group(i) for i in range(RX_COLOR_DEFAULT_GROUP_COUNT)]
         self._load_groups(initial)
+        self._retry = QTimer(self, singleShot=True, interval=50)
+        self._retry.timeout.connect(self._try_save)
+        self._draft: list[dict] | None = None
+        self.finished.connect(self._finish_save)
 
     def _load_groups(self, groups: list[dict]) -> None:
         self._original = groups
@@ -247,23 +253,51 @@ class KeywordConfigDialog(ThemedDialog):
 
     def refresh_saved_groups(self) -> None:
         # 只刷新未改动的窗口。子编辑器或选色器打开时，父窗口中的组仍被引用。
-        if QApplication.activeModalWidget() is self and self.groups() == self._original:
+        if self._draft is None and QApplication.activeModalWidget() is self and self.groups() == self._original:
             self._load_groups(rx_color_hilight.items)
 
     def accept(self) -> None:
+        if self._draft is not None:
+            return
         groups = self.groups()
+        if groups == self._original:
+            super().accept()
+            return
+        self._draft = groups
+        self._expected = self._original
+        self._retries_left = 5
+        self._try_save()
+
+    def _finish_save(self) -> None:
+        self._retry.stop()
+        self._draft = None
+        self._scroll.setEnabled(True)
+        self.apply_btn.setEnabled(len(self._groups) <= RX_COLOR_MAX_GROUPS)
+
+    def _try_save(self) -> None:
+        if self._draft is None:
+            return
         try:
-            if groups != self._original and not rx_color_hilight.save(groups, expected=self._original):
+            while not rx_color_hilight.save(self._draft, expected=self._expected):
+                # 只授权覆盖提问时的版本。确认期间再次更新时，必须重新核对。
+                self._expected = rx_color_hilight.items
                 answer = QMessageBox.question(
                     self, "关键字配置已更新",
                     "其他窗口已修改关键字配置。要用当前草稿覆盖最新的全部分组吗？",
                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                     QMessageBox.StandardButton.No,
                 )
-                if answer != QMessageBox.StandardButton.Yes:
+                if answer != QMessageBox.StandardButton.Yes or self._draft is None:
+                    self._finish_save()
                     return
-                rx_color_hilight.save(groups)
         except (OSError, ValueError) as exc:
+            if isinstance(exc, BlockingIOError) and self._retries_left:
+                self._retries_left -= 1
+                self._scroll.setEnabled(False)
+                self.apply_btn.setEnabled(False)
+                self._retry.start()
+                return
+            self._finish_save()
             QMessageBox.warning(self, "关键字配置保存失败", str(exc))
             return
         super().accept()

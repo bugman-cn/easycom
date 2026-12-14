@@ -7,15 +7,20 @@ from __future__ import annotations
 import json
 import logging
 import sys
+import time
+from collections import OrderedDict
+from collections.abc import Callable
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
+from PySide6.QtCore import QTimer
+
 from config.defaults import (
     DEFAULTS, DEFAULT_TS_FORMAT, RX_COLOR_DEFAULT_COLORS, RX_COLOR_DEFAULT_GROUP_COUNT,
 )
-from config.runtime import RX_COLOR_MAX_GROUPS
-from config.shared_data import SharedDataWatcher, SharedJson, atomic_write_json, json_lock
+from config.runtime import HISTORY_SAVE_DEBOUNCE_MS, RX_COLOR_MAX_GROUPS
+from config.shared_data import SharedDataWatcher, SharedJson, atomic_write_json, json_lock, read_for_update
 from utils import diagnostics
 
 # 配置目录与主配置文件
@@ -62,6 +67,9 @@ class AppConfig:
     def __init__(self) -> None:
         self._data: dict[str, Any] = dict(DEFAULTS)
         self._pending: dict[str, Any] = {}
+        self._paused = False
+        self._retry = QTimer(singleShot=True)
+        self._retry.timeout.connect(self.flush_pending)
         self._load()
 
     # ---------- 通用接口 ----------
@@ -184,6 +192,10 @@ class AppConfig:
     def send_hex(self, value: bool) -> None:
         self.set("send_hex", value)
 
+    def save_send_options(self, hex_enabled: bool, crlf_enabled: bool) -> None:
+        """一次提交历史导航恢复的发送选项。"""
+        self._save({"send_hex": hex_enabled, "send_crlf": crlf_enabled})
+
     @property
     def tx_echo_enabled(self) -> bool:
         return bool(self.get("tx_echo_enabled", DEFAULTS["tx_echo_enabled"]))
@@ -281,14 +293,16 @@ class AppConfig:
     def _read() -> dict:
         try:
             data = json.loads(_APP_CONFIG.read_bytes())
-            return data if isinstance(data, dict) else {}
-        except (FileNotFoundError, ValueError):
+        except FileNotFoundError:
             return {}
+        if not isinstance(data, dict):
+            raise ValueError("应用设置必须是对象")
+        return data
 
     def _load(self) -> None:
         try:
-            with json_lock(_APP_CONFIG):
-                loaded = self._read()
+            with json_lock(_APP_CONFIG, timeout=0):
+                loaded = read_for_update(_APP_CONFIG, self._read) or {}
                 self._data.update(loaded)
                 self._data["ts_format"] = self.ts_format
                 if loaded != self._data:
@@ -297,7 +311,7 @@ class AppConfig:
             # 只读目录或锁暂时不可用时，仍尽量恢复已有偏好。
             try:
                 self._data.update(self._read())
-            except OSError:
+            except (OSError, ValueError):
                 pass
             diagnostics.event(logging.WARNING, "加载应用设置失败", key="app.load")
 
@@ -305,15 +319,29 @@ class AppConfig:
         # 只提交本窗口真正改动的键。其他窗口的偏好仅用于下次启动。
         self._pending.update({k: v for k, v in changes.items() if self._data.get(k) != v})
         self._data.update(changes)
+        if not self._paused and not self._retry.isActive():
+            self.flush_pending()
+
+    def flush_pending(self, *, timeout: float = 0) -> bool:
         if not self._pending:
-            return
+            return True
         try:
-            with json_lock(_APP_CONFIG):
-                latest = self._read()
-                atomic_write_json(_APP_CONFIG, {**DEFAULTS, **latest, **self._pending})
-            self._pending.clear()
-        except OSError:
-            diagnostics.event(logging.WARNING, "保存应用设置失败", key="app.save")
+            with json_lock(_APP_CONFIG, timeout=timeout):
+                latest = read_for_update(_APP_CONFIG, self._read)
+                base = self._data if latest is None else latest
+                updated = {**DEFAULTS, **base, **self._pending}
+                if updated != latest:
+                    atomic_write_json(_APP_CONFIG, updated)
+        except (OSError, ValueError, TypeError) as exc:
+            busy = isinstance(exc, BlockingIOError)
+            if not busy:
+                diagnostics.event(logging.WARNING, "保存应用设置失败", key="app.save")
+            if not self._paused:
+                self._retry.start(50 if busy else 1000)
+            return False
+        self._pending.clear()
+        self._retry.stop()
+        return True
 
 
 # ---------- UART 端口配置历史 ----------------
@@ -331,49 +359,117 @@ def _com_sort_key(port: str) -> int:
 class _History(SharedJson):
     _saved_mtime: int | None = None
 
-    def _save(self, change) -> bool:
-        """change 只返回新列表或字典。写失败时保留本窗口的记录，不打断串口操作。"""
+    def __init__(self, path: Path, default: Callable, normalize: Callable) -> None:
+        self._pending: list[tuple[Any, Callable]] = []
+        self._paused = False
+        super().__init__(path, default, normalize)
+        self._retry = QTimer(self, singleShot=True)
+        self._retry.timeout.connect(self.flush_pending)
+
+    def reload(self) -> bool:
+        # 重试时会重读最新数据。期间的目录通知不能用旧快照覆盖本地编辑。
+        return not self._pending and super().reload()
+
+    def _save(self, change: Callable, *, promote=None, limit: int = 0, reset: bool = False,
+              defer: bool = False, immediate: bool = False) -> bool:
+        before = self._data
+        if reset:
+            self._pending.clear()
+        if promote is not None:
+            # 连续置顶只看最后出现的次序。不能跨越删除或条件更新，否则可能改变满表淘汰结果。
+            for i in range(len(self._pending) - 1, -1, -1):
+                key = self._pending[i][0]
+                if key is None:
+                    break
+                if key == promote:
+                    del self._pending[i]
+                    break
+        self._pending.append((promote, change))
+        if limit and len(self._pending) > limit and all(
+                k is not None and type(k) is type(promote) for k, _ in self._pending[-limit:]):
+            # 最近的不同新增项已经填满历史，之前的内容不会再影响任何磁盘快照。
+            del self._pending[:-limit]
+        if defer and not self._paused and not self._retry.isActive():
+            self._retry.start(HISTORY_SAVE_DEBOUNCE_MS)
+        if self._paused or (self._retry.isActive() and not immediate) or not self.flush_pending():
+            self._replace(change(before))
+        return before != self._data
+
+    def flush_pending(self, *, timeout: float = 0) -> bool:
+        """普通编辑不等待其他窗口释放写锁。重试时只合并尚未提交的增量。"""
+        if not self._pending:
+            return True
         try:
-            with json_lock(self.path):
-                latest = self._read()
-                updated = change(latest)
-                modified = updated != latest
-                if modified:
+            with json_lock(self.path, timeout=timeout):
+                latest = read_for_update(self.path, self._read)
+                updated = self._data if latest is None else latest
+                for _, change in self._pending:
+                    updated = change(updated)
+                if updated != latest:
                     atomic_write_json(self.path, updated)
                 self._saved_mtime = self.path.stat().st_mtime_ns if updated else None
-        except (OSError, ValueError, TypeError):
+        except (OSError, ValueError, TypeError) as exc:
             self._saved_mtime = None
-            diagnostics.event(logging.WARNING, f"保存历史失败: {self.path}", key=str(self.path))
-            updated = change(self._data)
-            modified = updated != self._data
+            busy = isinstance(exc, BlockingIOError)
+            if not busy:
+                diagnostics.event(logging.WARNING, f"保存历史失败: {self.path}", key=str(self.path))
+            if not self._paused:
+                self._retry.start(50 if busy else 1000)
+            return False
+        self._pending.clear()
+        self._retry.stop()
         self._replace(updated)
-        return modified
+        return True
 
 
 class UartHistory(_History):
     """串口配置历史。只更新指定端口的已修改字段。"""
 
     def __init__(self) -> None:
-        super().__init__(_CONFIG_DIR / "uart-history" / "history.json", dict, self._normalize_ports)
+        super().__init__(_CONFIG_DIR / "uart-history" / "history.json", OrderedDict, self._normalize_ports)
+        self._first_ports: list[str] = []
+        self._edits: OrderedDict[str, tuple[bool, dict]] = OrderedDict()
 
     @staticmethod
     def _normalize_ports(data: dict) -> dict:
         if not isinstance(data, dict):
             raise ValueError("串口历史必须是对象")
-        return {key: data[key] for key in sorted(data, key=_com_sort_key) if isinstance(data[key], dict)}
+        # 文件顺序记录最近使用时间。OrderedDict 能识别仅顺序发生的变化。
+        return OrderedDict((key, value) for key, value in data.items() if isinstance(value, dict))
 
     def get(self, port: str) -> dict | None:
         return self._data.get(port)
 
     def save(self, port: str, cfg: dict) -> None:
-        def update(ports: dict) -> dict:
-            result = ports.copy()
-            result[port] = {**result.pop(port, {}), **cfg}
-            while len(result) > _MAX_UART_CONFIG:
-                del result[next(iter(result))]
-            return self._normalize_ports(result)
+        # 初次访问的次序决定哪些磁盘字段能保留。超过容量后重新出现的端口必须从空值开始。
+        if not self._pending:
+            self._first_ports.clear()
+            self._edits.clear()
+            self._base_ports = self._data
+        if port not in self._edits:
+            fresh = len(self._edits) == _MAX_UART_CONFIG
+            if fresh:
+                self._edits.popitem(last=False)
+            else:
+                self._first_ports.append(port)
+            self._edits[port] = (fresh, {})
+        self._edits.move_to_end(port)
+        self._edits[port][1].update(cfg)
+        self._save(self._merge_ports, reset=True)
 
-        self._save(update)
+    def _merge_ports(self, ports: dict) -> dict:
+        # 本地预览始终基于未提交前的快照，真正写入时以锁内重读的内容为准。
+        result = (self._base_ports if ports is self._data else ports).copy()
+        for port in self._first_ports:
+            result[port] = result.pop(port, {})
+            while len(result) > _MAX_UART_CONFIG:
+                result.popitem(last=False)
+        for port, (fresh, fields) in self._edits.items():
+            previous = result.pop(port, {})
+            result[port] = fields.copy() if fresh else {**previous, **fields}
+        while len(result) > _MAX_UART_CONFIG:
+            result.popitem(last=False)
+        return result
 
     def note(self, port: str) -> str:
         value = self._data.get(port, {}).get("note", "")
@@ -417,14 +513,14 @@ class SearchHistory(_History):
                 return latest
             return self._clean([text, *latest])
 
-        self._save(update)
+        self._save(update, promote=None if require_existing else text, limit=_SEARCH_HISTORY_MAX)
 
     def clear(self) -> None:
-        self._save(lambda _: [])
+        self._save(lambda _: [], reset=True)
 
     def save(self, items: list[str]) -> None:
         """显式替换整个列表。单项操作使用 add 和 clear。"""
-        self._save(lambda _: self._clean(items))
+        self._save(lambda _: self._clean(items), reset=True)
 
 
 _TX_HISTORY_MAX = 99
@@ -458,24 +554,47 @@ class TxHistory(_History):
                     break
         return cleaned
 
-    def add(self, text: str, hex_enabled: bool, crlf_enabled: bool) -> None:
+    def add(self, text: str, hex_enabled: bool, crlf_enabled: bool, *, automatic: bool = False) -> None:
         entry = {"text": str(text), "hex": bool(hex_enabled), "crlf": bool(crlf_enabled)}
         if not entry["text"]:
             return
         # 定时重复发送跳过读写。若别的窗口刚清空历史，通知到达前也能重新记录。
-        if self._data and self._data[0] == entry and self._saved_mtime is not None:
+        defer = False
+        if self._data and (automatic or (self._data[0] == entry and self._saved_mtime is not None)):
             try:
-                if self.path.stat().st_mtime_ns == self._saved_mtime:
+                info = self.path.stat()
+                # 原子保存的空列表恰为 []，即使文件系统时间戳粒度较粗也能识别清空。
+                nonempty = info.st_size > len(b"[]")
+                if (not self._pending and self._data[0] == entry and nonempty
+                        and info.st_mtime_ns == self._saved_mtime):
                     return
+                # 仅合并已记录指令的定时置顶。清空后的首次重发和手动发送仍立即记录。
+                defer = automatic and nonempty and entry in self._data
             except OSError:
                 pass
-        self._save(lambda latest: ([entry] + [it for it in latest if it != entry])[:_TX_HISTORY_MAX])
+
+        # 同一批条件置顶之间不会淘汰记录，可以按最后出现的顺序合并。
+        # 新增、删除等操作会结束这一批，尚未写盘的新项不能转成条件置顶。
+        delayed = bool(self._pending) and isinstance(self._pending[-1][0], tuple)
+        defer = defer and (not self._pending or delayed)
+        key = (entry["text"], entry["hex"], entry["crlf"]) if defer else entry
+        if automatic and self._pending and self._pending[-1][0] == key:
+            return
+
+        def update(latest: list[dict]) -> list[dict]:
+            if defer and entry not in latest:
+                return latest  # 等待期间其他窗口删除或清空，不靠旧的定时操作恢复。
+            return ([entry] + [it for it in latest if it != entry])[:_TX_HISTORY_MAX]
+
+        # 写锁失败会清除 _saved_mtime，交给重试定时器，避免每次触发都争锁。
+        self._save(update, promote=key, limit=0 if defer else _TX_HISTORY_MAX,
+                   defer=defer, immediate=not automatic or (not defer and delayed))
 
     def clear(self) -> None:
-        self._save(lambda _: [])
+        self._save(lambda _: [], reset=True, immediate=True)
 
     def remove(self, entry: dict) -> bool:
-        return self._save(lambda latest: [it for it in latest if it != entry])
+        return self._save(lambda latest: [it for it in latest if it != entry], immediate=True)
 
 
 # ---------- 接收文本颜色高亮 --------------------------
@@ -495,9 +614,8 @@ class RxColorHighlight(SharedJson):
     def _normalize_groups(cls, loaded: list) -> list[dict]:
         if not isinstance(loaded, list) or not loaded:
             raise ValueError("关键词分组必须是非空列表")
-        # 外部配置超出上限时保留全部；仅补缺失字段，已有文本与选项保持原样。
-        normalized = cls._clean_groups(loaded)
-        return [{**defaults, **group} for defaults, group in zip(normalized, loaded)]
+        # 外部配置超出上限时保留全部。旧版多行字符串与列表使用同一套规范化规则。
+        return cls._clean_groups(loaded)
 
     @property
     def items(self) -> list[dict]:
@@ -529,6 +647,7 @@ class RxColorHighlight(SharedJson):
                 raise ValueError("关键词必须是列表或多行文本")
             texts = [text.strip() for text in raw_texts if isinstance(text, str) and text.strip()]
             cleaned.append({
+                **group,  # 保留扩展字段，已知字段使用校验后的值。
                 "color": color or cls.default_group(index)["color"],
                 "texts": texts,
                 "case_sensitive": bool(group.get("case_sensitive", False)),
@@ -543,12 +662,13 @@ class RxColorHighlight(SharedJson):
             raise ValueError(f"关键词分组数量必须为 1～{RX_COLOR_MAX_GROUPS} 组")
         cleaned = self._clean_groups(groups)
         # 在同一把锁内检查编辑起点，防止打开对话框后覆盖其他窗口的修改。
-        with json_lock(self.path):
-            latest = self._read()
-            conflict = expected is not None and latest != expected and latest != cleaned
+        with json_lock(self.path, timeout=0):
+            latest = read_for_update(self.path, self._read)
+            current = self._data if latest is None else latest
+            conflict = expected is not None and current != expected and current != cleaned
             if not conflict and latest != cleaned:
                 atomic_write_json(self.path, cleaned)
-        self._replace(latest if conflict else cleaned)
+        self._replace(current if conflict else cleaned)
         return not conflict
 
 
@@ -558,6 +678,26 @@ uart_history = UartHistory()
 search_history = SearchHistory()
 tx_history = TxHistory()
 rx_color_hilight = RxColorHighlight()
+
+
+def set_persistence_paused(paused: bool) -> None:
+    """关闭确认期间停用自动提交，显式 flush_pending 仍可写入。"""
+    for store in (config, uart_history, search_history, tx_history):
+        store._paused = paused
+        if paused:
+            store._retry.stop()
+        elif store._pending:
+            store._retry.start(0)
+
+
+def flush_pending_histories(*, timeout: float = 0.015) -> bool:
+    """共享锁等待预算，某一项失败仍要继续尝试其余历史。"""
+    deadline = time.monotonic() + timeout
+    saved = True
+    for store in (uart_history, search_history, tx_history):
+        if not store.flush_pending(timeout=max(0, deadline - time.monotonic())):
+            saved = False
+    return saved
 
 
 def watch_shared_data(parent, refresh_commands) -> SharedDataWatcher:
