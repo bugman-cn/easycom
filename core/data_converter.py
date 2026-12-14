@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 from datetime import datetime
+from functools import lru_cache
 
 
 def bytes_to_hex(data: bytes) -> str:
     """bytes -> 'AA BB CC' 大写空格分隔。"""
-    return " ".join(f"{b:02X}" for b in data)
+    return data.hex(" ").upper()
 
 
 def hex_string_to_bytes(s: str) -> bytes:
@@ -24,34 +25,38 @@ def hex_string_to_bytes(s: str) -> bytes:
         raise ValueError(f"HEX 字符串非法: {e}") from e
 
 
-def format_timestamp(ts_seconds: float | None = None, style: str = "yyyy-MM-dd hh:mm:ss.xxx") -> str:
-    """时间戳，精度到毫秒。"""
-    now = datetime.fromtimestamp(ts_seconds) if ts_seconds is not None else datetime.now()
+@lru_cache(maxsize=16)
+def _timestamp_pattern(style: str) -> str:
     style_key = (style or "").strip()
     if style_key.startswith("[") and style_key.endswith("]"):
         style_key = style_key[1:-1].strip()
-    key = style_key.lower()
-    aliases = {
-        "yyyy-mm-dd hh:mm:ss.xxx": "yyyy-MM-dd hh:mm:ss.xxx",
-        "yyyy-mm-dd hh:mm:ss.sss": "yyyy-MM-dd hh:mm:ss.xxx",
-        "yy-mm-dd hh:mm:ss.xxx": "yy-MM-dd hh:mm:ss.xxx",
-        "yy-mm-dd hh:mm:ss.sss": "yy-MM-dd hh:mm:ss.xxx",
-        "mm-dd hh:mm:ss.xxx": "MM-dd hh:mm:ss.xxx",
-        "mm-dd hh:mm:ss.sss": "MM-dd hh:mm:ss.xxx",
-        "hh:mm:ss.xxx": "hh:mm:ss.xxx",
-        "hh:mm:ss.sss": "hh:mm:ss.xxx",
-        "hh:mm:ss": "hh:mm:ss",
-    }
-    canonical = aliases.get(key, "yyyy-MM-dd hh:mm:ss.xxx")
-    fmt_map = {
-        "yyyy-MM-dd hh:mm:ss.xxx": "%Y-%m-%d %H:%M:%S.",
-        "yy-MM-dd hh:mm:ss.xxx": "%y-%m-%d %H:%M:%S.",
-        "MM-dd hh:mm:ss.xxx": "%m-%d %H:%M:%S.",
+    key = style_key.lower().replace(".sss", ".xxx")
+    return {
+        "yy-mm-dd hh:mm:ss.xxx": "%y-%m-%d %H:%M:%S.",
+        "mm-dd hh:mm:ss.xxx": "%m-%d %H:%M:%S.",
         "hh:mm:ss.xxx": "%H:%M:%S.",
         "hh:mm:ss": "%H:%M:%S",
-    }
-    fmt = fmt_map.get(canonical, fmt_map["yyyy-MM-dd hh:mm:ss.xxx"])
-    return now.strftime(fmt) + (f"{now.microsecond // 1000:03d}" if canonical != "hh:mm:ss" else "")
+    }.get(key, "%Y-%m-%d %H:%M:%S.")
+
+
+def format_timestamp(ts_seconds: float | None = None, style: str = "yyyy-MM-dd hh:mm:ss.xxx") -> str:
+    """时间戳，精度到毫秒。"""
+    now = datetime.fromtimestamp(ts_seconds) if ts_seconds is not None else datetime.now()
+    fmt = _timestamp_pattern(style)
+    return now.strftime(fmt) + (f"{now.microsecond // 1000:03d}" if fmt.endswith(".") else "")
+
+
+@lru_cache(maxsize=8)
+def _second_prefix(seconds: int, fmt: str) -> str:
+    return datetime.fromtimestamp(seconds).strftime(fmt)
+
+
+def format_timestamp_ms(milliseconds: int, style: str) -> str:
+    """高频接收行复用同一秒的日期和时间，只拼接变化的毫秒。"""
+    seconds, millis = divmod(milliseconds, 1000)
+    fmt = _timestamp_pattern(style)
+    prefix = _second_prefix(seconds, fmt)
+    return f"{prefix}{millis:03d}" if fmt.endswith(".") else prefix
 
 
 def append_crlf(text: str, line_ending: str = "\r\n") -> str:

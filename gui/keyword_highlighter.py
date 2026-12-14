@@ -152,6 +152,7 @@ class KeywordHighlighter(QObject):
                 matches.sort(key=lambda span: (span[0], -(span[1] - span[0]), span[2]))
                 cached = []
                 previous_end = -1
+                plain_index = 0
                 for match_number, (start, end, index) in enumerate(matches):
                     if match_number % 32 == 0:
                         yield
@@ -159,7 +160,13 @@ class KeywordHighlighter(QObject):
                         continue
                     previous_end = end
                     # ANSI retains its format even when a keyword straddles it.
-                    for lo, hi in plain:
+                    # 匹配与文本片段都有序。已经滑过的片段不会被后续匹配覆盖。
+                    while plain_index < len(plain) and plain[plain_index][1] <= start:
+                        plain_index += 1
+                    for i in range(plain_index, len(plain)):
+                        lo, hi = plain[i]
+                        if lo >= end:
+                            break
                         begin, finish = max(lo, start), min(hi, end)
                         if finish > begin:
                             cached.append((begin, finish, index))

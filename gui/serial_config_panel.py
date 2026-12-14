@@ -6,7 +6,9 @@
 """
 from __future__ import annotations
 
-from PySide6.QtCore import QEasingCurve, QPropertyAnimation, Qt, QTimer, Signal
+import logging
+
+from PySide6.QtCore import QEasingCurve, QObject, QPropertyAnimation, QThreadPool, Qt, QTimer, Signal
 from PySide6.QtGui import QIntValidator
 from config.layout import (
     CONTROL_HEIGHT,
@@ -44,6 +46,7 @@ from gui.emoji_button import EmojiButton
 from gui.rounded_scroll_bar import RoundedSelectionDelegate, configure_combo_popup
 from utils.font_manager import apply_display_fallbacks, get_display_font_css_stack
 from utils.theme import active_green_style
+from utils import diagnostics
 
 
 # 校验位下拉文本 -> pyserial parity
@@ -96,6 +99,19 @@ class _PortCombo(QComboBox):
             v.setMaximumWidth(max(popup_w, 700))
 
 
+class _PortScan(QObject):
+    """只在后台枚举设备。串口列表、历史选择与样式均由界面线程更新。"""
+    ready = Signal(object)
+
+    def run(self) -> None:
+        try:
+            ports = sorted(SerialWorker.list_ports(), key=lambda p: _com_sort_key(p[1]))
+        except Exception:
+            diagnostics.event(logging.WARNING, "串口枚举失败", key="serial.scan", exc_info=True)
+            ports = None
+        self.ready.emit(ports)
+
+
 class SerialConfigPanel(QWidget):
     open_requested = Signal(dict)
     close_requested = Signal()
@@ -107,6 +123,9 @@ class SerialConfigPanel(QWidget):
         super().__init__(parent)
         self._port_descriptions: dict[str, str] = {}  # device → full display
         self._ports_refreshed = False
+        self._scanning = False
+        self._scan = _PortScan()
+        self._scan.ready.connect(self._apply_ports, Qt.ConnectionType.QueuedConnection)
         self._build_ui()
         self.port_combo.popup_about_to_show.connect(self._ensure_ports_refreshed)
         self._reconf_timer = QTimer(self)
@@ -123,7 +142,7 @@ class SerialConfigPanel(QWidget):
         # 自动轮询串口插拔（2000ms），不断开已连接端口
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(SERIAL_POLL_INTERVAL_MS)
-        self._poll_timer.timeout.connect(self._poll_ports)
+        self._poll_timer.timeout.connect(self.refresh_ports)
         self._poll_timer.start()
         QTimer.singleShot(0, self.refresh_ports)
 
@@ -301,30 +320,20 @@ class SerialConfigPanel(QWidget):
             self.refresh_ports()
 
     def refresh_ports(self) -> None:
-        current_device = self.port_combo.currentText()
-        self.port_combo.clear()
-        self._port_descriptions.clear()
-        ports = SerialWorker.list_ports()
-        available = {p[1] for p in ports}
-        if ports:
-            ports.sort(key=lambda p: _com_sort_key(p[1]))
-            for display, device in ports:
-                self.port_combo.addItem(device)
-                self._port_descriptions[device] = display
-            # 按 device 名恢复选中；失效端口只保留在可编辑显示框中，不加入下拉列表
-            if current_device and current_device != "NULL":
-                if current_device in available:
-                    self.port_combo.setCurrentText(current_device)
-                else:
-                    self.port_combo.setEditText(current_device)
-        else:
-            self.port_combo.addItem("NULL")
-            if current_device and current_device != "NULL":
-                self.port_combo.setEditText(current_device)
-        self._sync_popup_width()
-        self._update_port_tooltip()
-        self._update_port_status_style(current_device, available)
-        self._ports_refreshed = True
+        if not self._scanning:
+            self._scanning = True
+            QThreadPool.globalInstance().start(self._scan.run)
+
+    def has_port(self, port: str) -> bool:
+        return port in self._port_descriptions
+
+    def set_transition_active(self, active: bool) -> None:
+        """旧连接排空期间避免新参数覆盖待打开的配置。"""
+        if active:
+            self._reconf_timer.stop()
+        for control in (self.open_btn, self.port_combo, self.baud_combo,
+                        self.data_combo, self.stop_combo, self.parity_combo):
+            control.setEnabled(not active)
 
     def get_config(self) -> dict:
         return {
@@ -570,14 +579,15 @@ class SerialConfigPanel(QWidget):
             row.setMaximumHeight(16777215 if checked else 0)
             row.setMinimumHeight(0)
 
-    def _poll_ports(self) -> None:
-        """定时轮询串口列表，检测插拔；不断开已连接的端口。"""
-        ports = SerialWorker.list_ports()
-        ports.sort(key=lambda p: _com_sort_key(p[1]))
+    def _apply_ports(self, ports: list[tuple[str, str]] | None) -> None:
+        self._scanning = False
+        if ports is None:
+            return
+        diagnostics.recover("serial.scan")
         current_device = self.port_combo.currentText()
-        current_items = {self.port_combo.itemText(i) for i in range(self.port_combo.count())}
+        descriptions = {device: display for display, device in ports}
         new_items = {p[1] for p in ports}
-        if current_items == new_items:
+        if self._ports_refreshed and self._port_descriptions == descriptions:
             self._update_port_status_style(current_device, new_items)
             return
         # 临时阻断信号，避免刷新列表时触发 currentTextChanged → 重连
@@ -599,7 +609,13 @@ class SerialConfigPanel(QWidget):
                 self.port_combo.setEditText(current_device)
         self.port_combo.blockSignals(False)
         self._sync_popup_width()
-        self._update_port_status_style(current_device, new_items)
+        selected = self.port_combo.currentText()
+        if not self._ports_refreshed and not current_device:
+            self._on_port_changed(selected)
+        else:
+            self._update_port_tooltip()
+        self._ports_refreshed = True
+        self._update_port_status_style(selected, new_items)
 
     def _sync_popup_width(self) -> None:
         """下拉 popup 宽度 = max(控件宽度, 最宽描述文本 + 余量)。"""
@@ -624,20 +640,14 @@ class SerialConfigPanel(QWidget):
     def _update_port_status_style(self, current_device: str, available: set) -> None:
         """当前选中串口不在可用列表中时显示透明红色背景。"""
         if current_device and current_device != "NULL" and current_device not in available:
-            self.port_combo.setStyleSheet(
+            style = (
                 f"QComboBox {{ background-color: {THEME_COLORS[config.theme]['status_error_soft_bg']}; }}"
                 f"QComboBox {{ font-family: {get_display_font_css_stack()}; }}"
             )
         else:
-            self.port_combo.setStyleSheet(
-                f"QComboBox {{ font-family: {get_display_font_css_stack()}; }}"
-            )
-
-    def refresh_port_status(self) -> None:
-        """立即刷新串口号背景状态（供外部在断开事件时调用）。"""
-        current = self.port_combo.currentText()
-        available = {p[1] for p in SerialWorker.list_ports()}
-        self._update_port_status_style(current, available)
+            style = f"QComboBox {{ font-family: {get_display_font_css_stack()}; }}"
+        if self.port_combo.styleSheet() != style:
+            self.port_combo.setStyleSheet(style)
 
     # ---------- 字体 ----------
     def set_display_font(self, family: str, size: int) -> None:

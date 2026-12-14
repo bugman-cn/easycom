@@ -11,8 +11,16 @@ _NON_BMP = re.compile(r"[^\u0000-\uffff]")
 
 def utf16_positions(text: str):
     """Convert Python indices to QTextCursor positions without copying the text."""
+    if text.isascii():
+        return _identity
     extra = [m.start() for m in _NON_BMP.finditer(text)]
+    if not extra:
+        return _identity
     return lambda index: index + bisect_left(extra, index)
+
+
+def _identity(index: int) -> int:
+    return index
 
 
 class SearchPattern:

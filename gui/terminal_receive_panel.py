@@ -5,7 +5,9 @@ from bisect import bisect_left
 
 import codecs
 import re
+from functools import lru_cache
 from pathlib import Path
+from time import perf_counter
 
 from PySide6.QtCore import QElapsedTimer, QEvent, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QKeyEvent, QKeySequence, QPainterPath, QRegion, QShortcut, QTextCharFormat, QTextCursor, QTextFormat
@@ -47,7 +49,10 @@ from config.runtime import (
     PANEL_ANIMATION_DURATION_MS,
     RX_DISPLAY_MAX_LINES,
     SEARCH_DEBOUNCE_INTERVAL_MS,
+    TERMINAL_RX_CHUNK_BYTES,
+    TERMINAL_RX_CONTINUE_MS,
     TERMINAL_RX_FLUSH_TIMEOUT_MS,
+    TERMINAL_RX_SLICE_BUDGET_MS,
 )
 from config.theme import THEME_COLORS
 from config.ui import DEFAULT_DISPLAY_FONT_SIZE_PT, EMOJI_BUTTON_TEXTS
@@ -55,6 +60,7 @@ from gui.emoji_button import EmojiButton
 from gui.document_search import DocumentSearch
 from gui.line_number_gutter import LineNumberGutter
 from gui.rounded_scroll_bar import RoundedScrollBar, configure_combo_popup
+from gui.selection_counter import SelectionCounter
 from utils.file_logger import save_text
 from utils.font_manager import (
     get_default_font,
@@ -66,7 +72,11 @@ class TerminalReceivePanel(QWidget):
     """终端模式接收面板：按键即发，CSI 仿真，布局与普通接收区一致。"""
 
     _CSI_RE = re.compile(r"\x1b\[([0-9;?]*)([@-~])")
-    _PARTIAL_CSI_RE = re.compile(rb"(?:\x1b|\x1b\[[0-9;?]{0,15})$")
+    _PARTIAL_CSI_RE = re.compile(rb"\x1b(?:\[[0-9;?]*)?")
+    _CONTROL_BYTES = re.compile(rb"[\x1b\n\b\t]|\r(?!\n)")
+    _IGNORED_CHARS = re.compile(r"[\x00-\x07\x0b\x0c\x0e-\x1f\x7f]")
+    _CURSOR_CONTROLS = re.compile(r"[\b\t]|\r(?!\n)")
+    _PLAIN_TOKENS = re.compile(r"\r\n|[\r\n\b\t]|[^\r\n\b\t]+")
     _WRAP_RADIUS = RECEIVE_WRAP_RADIUS
 
     _ANSI_FG: dict[int, str] = {
@@ -101,7 +111,10 @@ class TerminalReceivePanel(QWidget):
         self._line_click_held = False
         self._auto_log_fp = None
         self._auto_log_path = ""
+        self._log_parts: list[str] = []
         self._byte_buf = bytearray()
+        self._last_cr = False
+        self._suppress_scroll_signal = False
         self._decoder_encoding = config.encoding
         self._decoder = codecs.getincrementaldecoder(config.encoding)(errors="replace")
         self._hist_nav_index: int = -1
@@ -123,7 +136,6 @@ class TerminalReceivePanel(QWidget):
 
         self._flush_timer = QTimer(self)
         self._flush_timer.setSingleShot(True)
-        self._flush_timer.setInterval(TERMINAL_RX_FLUSH_TIMEOUT_MS)
         self._flush_timer.timeout.connect(self._flush_buf)
 
         # ——— 主布局：左(终端+检索栏) + 右(控制栏) ———
@@ -184,9 +196,10 @@ class TerminalReceivePanel(QWidget):
 
         # 滚动条用户手动滚动 → 同步自动滚动按钮状态
         self._edit.verticalScrollBar().valueChanged.connect(self._on_user_scroll)
-        self._edit.textChanged.connect(self._on_terminal_text_changed)
         self._edit.cursorPositionChanged.connect(self._update_cursor_line_highlight)
-        self._edit.selectionChanged.connect(self._on_selection_changed)
+        self._selection_counter = SelectionCounter(
+            self._edit, lambda: config.encoding, "\n", self._show_selection_size
+        )
 
         self._edit.viewport().setMouseTracking(True)
         self._edit.installEventFilter(self)
@@ -273,7 +286,7 @@ class TerminalReceivePanel(QWidget):
 
     def _on_user_scroll(self, value: int) -> None:
         """根据滚动模式处理用户滚动。"""
-        if getattr(self, '_suppress_scroll_signal', False):
+        if self._suppress_scroll_signal:
             return
         mode = config.scroll_mode
         sb = self._edit.verticalScrollBar()
@@ -418,10 +431,6 @@ class TerminalReceivePanel(QWidget):
         self._reset_search_nav_state()
         self._search_timer.start()
 
-    def _on_terminal_text_changed(self) -> None:
-        """终端文本变化时，搜索栏开启且有关键词则防抖刷新匹配。"""
-        self._defer_search_refresh()
-
     def _reset_search_nav_state(self) -> None:
         self._search_nav_index = -1
         self._search_nav_activated = False
@@ -442,10 +451,6 @@ class TerminalReceivePanel(QWidget):
             ("正在更新匹配…" if search and search.updating else "")
         )
 
-    def _defer_search_refresh(self) -> None:
-        if hasattr(self, "_search"):
-            self._search.schedule()
-
     def _on_search_options_changed(self, _checked: bool) -> None:
         if hasattr(self, "_search"):
             self._search.clear()
@@ -453,15 +458,13 @@ class TerminalReceivePanel(QWidget):
         self._search_timer.start()
 
     def _update_cursor_line_highlight(self) -> None:
-        self._render_search_highlights()
+        if hasattr(self, "_search"):
+            self._search.repaint()
 
-    def _on_selection_changed(self) -> None:
-        text = self._edit.textCursor().selectedText()
-        if not text:
+    def _show_selection_size(self, n: int | None) -> None:
+        if n is None:
             self._sel_label.hide()
             return
-        text = text.replace(" ", "\n")
-        n = len(text.encode(config.encoding, errors="replace"))
         self._sel_label.setText(f"选中: {n} Byte")
         self._sel_label.adjustSize()
         self._sel_label.show()
@@ -695,20 +698,31 @@ class TerminalReceivePanel(QWidget):
 
     def reset(self) -> None:
         self._reset_line_click()
+        self._reset_stream()
         self._edit.clear()
         self._search_extras = []
         self._apply_all_highlights([])
+        self._term_cursor_pos = 0
+
+    def _reset_stream(self) -> None:
+        self._flush_timer.stop()
         self._byte_buf.clear()
+        self._last_cr = False
         self._decoder = codecs.getincrementaldecoder(config.encoding)(errors="replace")
         self._decoder_encoding = config.encoding
-        self._flush_timer.stop()
         self._sgr_fg = self._sgr_bg = None
         self._sgr_bold = False
         self._cursor_stack.clear()
-        self._term_cursor_pos = 0
+
+    def finish_stream(self) -> None:
+        """断开时保留显示内容，避免残缺字符或控制序列跨入下一次连接。"""
+        self.flush_pending()
+        self._reset_stream()
 
     def append_system_message(self, text: str) -> None:
         """向终端区追加系统消息（灰色文本，无时间戳）。"""
+        self.flush_pending()
+        self._last_cr = False
         sys_fmt = QTextCharFormat()
         sys_fmt.setForeground(QColor(THEME_COLORS[config.theme]["gutter_text"]))
         cursor = QTextCursor(self._edit.document())
@@ -718,20 +732,21 @@ class TerminalReceivePanel(QWidget):
         cursor.insertText(text, sys_fmt)
         self._term_cursor_pos = cursor.position()
         self._suppress_scroll_signal = True
-        self._edit.setTextCursor(cursor)
-        self._edit.ensureCursorVisible()
+        try:
+            self._edit.setTextCursor(cursor)
+            self._edit.ensureCursorVisible()
+        finally:
+            self._suppress_scroll_signal = False
 
     def append_data(self, data: bytes, ts: float, spb: float) -> None:
         """对齐 ReceivePanel.append_data 签名。"""
-        self._byte_buf.extend(data)
-        if not self._flush_timer.isActive():
-            self._flush_timer.start()
+        self.append_chunks([(data, ts, spb)])
 
     def append_chunks(self, chunks: list[tuple[bytes, float, float]]) -> None:
         for data, _ts, _spb in chunks:
             self._byte_buf.extend(data)
         if chunks and not self._flush_timer.isActive():
-            self._flush_timer.start()
+            self._flush_timer.start(TERMINAL_RX_FLUSH_TIMEOUT_MS)
 
     def echo_send(self, data: bytes, force_hex: bool = False) -> None:
         """对齐 ReceivePanel.echo_send，终端模式设备回显覆盖，不处理。"""
@@ -759,24 +774,59 @@ class TerminalReceivePanel(QWidget):
 
     # ——— 数据刷新 ———
 
-    def _flush_buf(self) -> None:
-        if len(self._byte_buf) > 1_000_000:
-            text = self._decode_received(bytes(self._byte_buf))
-            self._byte_buf.clear()
-            self._write_to_terminal(text)
-            return
-        tail = bytes(self._byte_buf[-32:] if len(self._byte_buf) > 32 else self._byte_buf)
-        m = self._PARTIAL_CSI_RE.search(tail)
-        if m:
-            cut = len(self._byte_buf) - len(tail) + m.start()
-            safe = bytes(self._byte_buf[:cut])
-            del self._byte_buf[:cut]
-        else:
-            safe = bytes(self._byte_buf)
-            self._byte_buf.clear()
-        if safe:
-            text = self._decode_received(safe)
-            self._write_to_terminal(text)
+    def pending_bytes(self) -> int:
+        return len(self._byte_buf) + len(self._decoder.getstate()[0])
+
+    def has_pending_work(self) -> bool:
+        return self._flush_timer.isActive()
+
+    def flush_pending(self) -> None:
+        """在切换模式或结束日志前排空完整数据，保留半个字符和未完的 CSI。"""
+        self._flush_timer.stop()
+        self._flush_buf(force=True)
+
+    def _chunk_length(self) -> int:
+        buf = self._byte_buf
+        end = min(len(buf), TERMINAL_RX_CHUNK_BYTES)
+        # 同一超长行每次追加都会重新软换行。只在行末合并连续纯文本，避免反复布局。
+        if end < len(buf) and self._term_cursor_pos >= TERMINAL_RX_CHUNK_BYTES:
+            doc = self._edit.document()
+            if self._term_cursor_pos == doc.characterCount() - 1 and doc.lastBlock().length() > end:
+                limit = min(len(buf), end * 4)
+                control = self._CONTROL_BYTES.search(buf, 0, limit)
+                plain_end = control.start() if control else limit
+                if plain_end > end:
+                    return plain_end
+        # 大量短行或控制符的 Qt 操作远比同样字节数的普通文本昂贵。
+        for count, match in enumerate(self._CONTROL_BYTES.finditer(buf, 0, end), 1):
+            if count == 128:
+                end = match.end()
+                break
+        esc = buf.rfind(b"\x1b", 0, end)
+        if esc >= 0 and self._PARTIAL_CSI_RE.fullmatch(buf, esc, end):
+            # 仅剩残尾时等待新数据，不用定时器空转。异常超长序列不能阻塞后续输入。
+            if esc or end < TERMINAL_RX_CHUNK_BYTES:
+                end = esc
+        return end
+
+    def _flush_buf(self, force: bool = False) -> None:
+        deadline = perf_counter() + TERMINAL_RX_SLICE_BUDGET_MS / 1000
+        while self._byte_buf:
+            size = self._chunk_length()
+            if not size:
+                return
+            data = bytes(memoryview(self._byte_buf)[:size])
+            del self._byte_buf[:size]
+            text = self._decode_received(data)
+            if text:
+                # 独立 CR 立即回到行首；若下一片以 LF 开头，日志仍按 CRLF 记录。
+                if self._last_cr and text.startswith("\n"):
+                    text = "\r" + text
+                self._last_cr = text.endswith("\r")
+                self._write_to_terminal(text)
+            if not force and self._byte_buf and perf_counter() >= deadline:
+                self._flush_timer.start(TERMINAL_RX_CONTINUE_MS)
+                return
 
     def _decode_received(self, data: bytes) -> str:
         if self._decoder_encoding != config.encoding:
@@ -786,125 +836,101 @@ class TerminalReceivePanel(QWidget):
 
     # ——— 终端写入核心 ———
 
-    @staticmethod
-    def _sanitize_plain_text(text: str) -> str:
-        """过滤不可见控制字符，避免异常 ESC 片段落屏成乱码。"""
-        if not text:
-            return ""
-        out: list[str] = []
-        for ch in text:
-            o = ord(ch)
-            if ch in ("\r", "\n", "\b", "\t") or (o >= 0x20 and o != 0x7F):
-                out.append(ch)
-        return "".join(out)
-
     def _write_to_terminal(self, text: str) -> None:
-        self._defer_search_refresh()
         cursor = QTextCursor(self._edit.document())
         cursor.setPosition(self._term_cursor_pos)
 
         sb = self._edit.verticalScrollBar()
         old_val = sb.value()
-        content_fits = sb.maximum() <= 0
-        was_at_bottom = content_fits or old_val >= sb.maximum()
-
-        cursor.beginEditBlock()
-        try:
-            pos = 0
-            for m in self._CSI_RE.finditer(text):
-                plain = self._sanitize_plain_text(text[pos:m.start()])
-                if plain:
-                    self._insert_plain(cursor, plain)
-                params_str = m.group(1)
-                cmd = m.group(2)
-                private = params_str.startswith("?")
-                if private:
-                    params_str = params_str[1:]
-                params = [int(p) if p else 0 for p in params_str.split(";")] if params_str else [0]
-                self._handle_csi(cursor, cmd, params, private)
-                pos = m.end()
-
-            plain = self._sanitize_plain_text(text[pos:])
-            if plain:
-                self._insert_plain(cursor, plain)
-        finally:
-            cursor.endEditBlock()
-
-        self._term_cursor_pos = cursor.position()
+        follow = self._auto_scroll_chk.isChecked() and (
+            config.scroll_mode == "manual" or old_val >= sb.maximum()
+        )
         self._suppress_scroll_signal = True
-        self._edit.setTextCursor(cursor)
-
-        # 手动模式：仅 🔁 按钮控制；半自动：用户位置 + 🔁 联合控制
-        if config.scroll_mode == "manual":
-            if self._auto_scroll_chk.isChecked():
-                sb.setValue(sb.maximum())
-            else:
-                sb.setValue(old_val)
-        else:
-            if was_at_bottom and self._auto_scroll_chk.isChecked():
-                sb.setValue(sb.maximum())
-            else:
-                sb.setValue(old_val)
-        self._suppress_scroll_signal = False
+        try:
+            cursor.beginEditBlock()
+            try:
+                pos = 0
+                for m in self._CSI_RE.finditer(text):
+                    if m.start() > pos:
+                        self._insert_plain(cursor, text[pos:m.start()])
+                    params = m.group(1)
+                    if "?" not in params:  # 私有或非标准 CSI 不影响终端显示
+                        values = [int(p) if p else 0 for p in params.split(";")]
+                        self._handle_csi(cursor, m.group(2), values)
+                    pos = m.end()
+                if pos < len(text):
+                    self._insert_plain(cursor, text[pos:])
+            finally:
+                cursor.endEditBlock()
+            self._term_cursor_pos = cursor.position()
+            self._edit.setTextCursor(cursor)
+            sb.setValue(sb.maximum() if follow else old_val)
+        finally:
+            self._suppress_scroll_signal = False
+            self._flush_log_parts()
 
     def _insert_plain(self, cursor: QTextCursor, text: str) -> None:
-        i = 0
-        while i < len(text):
-            ch = text[i]
-            if ch == "\r":
-                if i + 1 < len(text) and text[i + 1] == "\n":
-                    cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock)
-                    cursor.insertBlock()
-                    self._sgr_fg = self._sgr_bg = None
-                    self._sgr_bold = False
-                    self._auto_write("\r\n")
-                    i += 2
-                else:
-                    cursor.movePosition(QTextCursor.MoveOperation.StartOfBlock)
-                    i += 1
-            elif ch == "\n":
+        text = self._IGNORED_CHARS.sub("", text)
+        if not text:
+            return
+        # 只有文档末尾的无样式纯追加才能合并；覆盖写、制表和光标移动仍逐段解释。
+        default_fmt = self._text_format(None, None, False)
+        if (cursor.atEnd() and not (self._sgr_fg or self._sgr_bg or self._sgr_bold)
+                and not self._CURSOR_CONTROLS.search(text)
+                and (not text.startswith(("\n", "\r\n")) or cursor.charFormat() == default_fmt)):
+            cursor.insertText(text.replace("\r\n", "\n"), default_fmt)
+            self._auto_write(text)
+            return
+        for match in self._PLAIN_TOKENS.finditer(text):
+            token = match.group()
+            if token == "\r":
+                cursor.movePosition(QTextCursor.MoveOperation.StartOfBlock)
+            elif token in ("\r\n", "\n"):
                 cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock)
                 cursor.insertBlock()
                 self._sgr_fg = self._sgr_bg = None
                 self._sgr_bold = False
-                self._auto_write("\n")
-                i += 1
-            elif ch == "\b":
+                self._auto_write(token)
+            elif token == "\b":
                 cursor.movePosition(QTextCursor.MoveOperation.Left, QTextCursor.MoveMode.MoveAnchor)
-                i += 1
-            elif ch == "\t":
+            elif token == "\t":
                 spaces = 8 - (cursor.columnNumber() % 8)
                 self._insert_styled(cursor, " " * spaces)
-                i += 1
             else:
-                j = i + 1
-                while j < len(text) and text[j] not in ("\r", "\n", "\b", "\t"):
-                    j += 1
-                segment = text[i:j]
-                self._insert_styled(cursor, segment)
-                self._auto_write(segment)
-                i = j
+                self._insert_styled(cursor, token)
+                self._auto_write(token)
+
+    @staticmethod
+    @lru_cache(maxsize=128)
+    def _text_format(fg: str | None, bg: str | None, bold: bool) -> QTextCharFormat:
+        fmt = QTextCharFormat()
+        if fg:
+            fmt.setForeground(QColor(fg))
+        if bg:
+            fmt.setBackground(QColor(bg))
+        if bold:
+            fmt.setFontWeight(QFont.Weight.Bold)
+        return fmt
 
     def _insert_styled(self, cursor: QTextCursor, text: str) -> None:
-        fmt = QTextCharFormat()
-        if self._sgr_fg:
-            fmt.setForeground(QColor(self._sgr_fg))
-        if self._sgr_bg:
-            fmt.setBackground(QColor(self._sgr_bg))
-        if self._sgr_bold:
-            fmt.setFontWeight(QFont.Weight.Bold)
-        if not self._sgr_fg and not self._sgr_bg and not self._sgr_bold:
-            fmt = QTextCharFormat()
+        fmt = self._text_format(self._sgr_fg, self._sgr_bg, self._sgr_bold)
         if not cursor.atBlockEnd():
             cursor.movePosition(QTextCursor.MoveOperation.Right, QTextCursor.MoveMode.KeepAnchor, len(text))
         cursor.insertText(text, fmt)
 
-
     def _auto_write(self, text: str) -> None:
-        if self._auto_log_fp is None:
+        if self._auto_log_fp is not None:
+            self._log_parts.append(text)
+
+    def _flush_log_parts(self) -> None:
+        if not self._log_parts:
             return
-        cleaned = self._CSI_RE.sub("", text)
-        if not self._auto_log_fp.write(cleaned):
+        parts, self._log_parts = self._log_parts, []
+        writer = self._auto_log_fp
+        if writer is None:
+            return
+        write_many = getattr(writer, "write_many", None)
+        if not (write_many(parts) if write_many else all(writer.write(part) for part in parts)):
             self.stop_auto_save(close_writer=False)
 
     def _move_to_col(self, cursor: QTextCursor, col: int) -> None:
@@ -918,9 +944,7 @@ class TerminalReceivePanel(QWidget):
             cursor.insertText(padding)
             self._auto_write(padding)
 
-    def _handle_csi(self, cursor: QTextCursor, cmd: str, params: list[int], private: bool = False) -> None:
-        if private:
-            return
+    def _handle_csi(self, cursor: QTextCursor, cmd: str, params: list[int]) -> None:
         if cmd == "m":
             self._csi_sgr(params)
         elif cmd == "A":
@@ -939,8 +963,8 @@ class TerminalReceivePanel(QWidget):
             row = max(params[0] - 1, 0) if len(params) > 0 and params[0] > 0 else 0
             col = max(params[1] - 1, 0) if len(params) > 1 and params[1] > 0 else 0
             cursor.movePosition(QTextCursor.MoveOperation.Start)
-            for _ in range(row):
-                cursor.movePosition(QTextCursor.MoveOperation.Down, QTextCursor.MoveMode.MoveAnchor)
+            if row:
+                cursor.movePosition(QTextCursor.MoveOperation.Down, QTextCursor.MoveMode.MoveAnchor, row)
             self._move_to_col(cursor, col)
         elif cmd == "G":
             col = max(params[0] - 1, 0) if len(params) > 0 and params[0] > 0 else 0
@@ -984,11 +1008,11 @@ class TerminalReceivePanel(QWidget):
             blk, col, fg, bg, bold = self._cursor_stack.pop()
             self._sgr_fg, self._sgr_bg, self._sgr_bold = fg, bg, bold
             cursor.movePosition(QTextCursor.MoveOperation.Start)
-            for _ in range(blk):
-                cursor.movePosition(QTextCursor.MoveOperation.Down, QTextCursor.MoveMode.MoveAnchor)
+            if blk:
+                cursor.movePosition(QTextCursor.MoveOperation.Down, QTextCursor.MoveMode.MoveAnchor, blk)
             cursor.movePosition(QTextCursor.MoveOperation.StartOfBlock)
-            for _ in range(col):
-                cursor.movePosition(QTextCursor.MoveOperation.Right, QTextCursor.MoveMode.MoveAnchor)
+            if col:
+                cursor.movePosition(QTextCursor.MoveOperation.Right, QTextCursor.MoveMode.MoveAnchor, col)
 
     def _csi_sgr(self, params: list[int]) -> None:
         i = 0

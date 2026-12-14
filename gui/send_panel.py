@@ -1,6 +1,7 @@
 """发送区面板：ASCII/HEX 切换、回车换行、定时发送。紧凑布局适配右侧。"""
 from __future__ import annotations
 
+from collections.abc import Callable
 from html import escape
 
 from PySide6.QtCore import QEvent, QPoint, Qt, QTimer, Signal, Slot
@@ -70,8 +71,10 @@ class SendPanel(QWidget):
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
+        self._auto_send_ready: Callable[[], bool] | None = None
+        self._send_cache: tuple[tuple[bool, bool, str, str], str, bytes] | None = None
         self._timer = QTimer(self)
-        self._timer.timeout.connect(self._do_send)
+        self._timer.timeout.connect(self._on_auto_send)
         self._history_items: list[dict] = []       # 历史条目标
         self._history_index: int = -1              # 当前导航索引，-1=未导航
         self._history_draft: str = ""              # 导航前保存的草稿文本
@@ -217,6 +220,14 @@ class SendPanel(QWidget):
         QTimer.singleShot(0, self._warm_history_menu)
         self._update_tx_byte_count()
 
+    def set_auto_send_ready(self, ready: Callable[[], bool]) -> None:
+        self._auto_send_ready = ready
+
+    def _on_auto_send(self) -> None:
+        # 串口尚未写完时跳过本次定时器触发，避免积压后集中补发。
+        if self._auto_send_ready is None or self._auto_send_ready():
+            self._do_send()
+
     def _on_auto_toggled(self, checked: bool) -> None:
         if checked:
             ms = self._interval_ms()
@@ -257,43 +268,39 @@ class SendPanel(QWidget):
 
     @Slot()
     def _do_send(self, flash_on_empty: bool = False) -> None:
-        text = self.input.toPlainText()
-        le = config.tx_line_ending
-        if self.hex_chk.isChecked():
-            if not text.strip():
-                if self.crlf_chk.isChecked():
-                    data = le.encode("ascii")
-                else:
+        options = (self.hex_chk.isChecked(), self.crlf_chk.isChecked(), config.tx_line_ending, config.tx_encoding)
+        hex_on, crlf_on, le, encoding = options
+        if self._send_cache is not None and self._send_cache[0] == options:
+            _, text, data = self._send_cache
+        else:
+            text = self.input.toPlainText()
+            if not text or (hex_on and not text.strip()):
+                if not crlf_on:
                     if flash_on_empty:
                         self._flash_empty_input()
                     return
-            else:
+                data = le.encode("ascii")
+            elif hex_on:
                 normalized, data = self._hex_normalize_for_send(text)
                 if normalized and normalized != text:
+                    text = normalized
                     self._replace_input_text(normalized)
                     self._update_crlf_ghost()
                     QTimer.singleShot(0, self._update_crlf_ghost)
-                if self.crlf_chk.isChecked():
+                if crlf_on:
                     data += le.encode("ascii")
-        else:
-            if not text:
-                if self.crlf_chk.isChecked():
-                    data = le.encode("ascii")
-                else:
-                    if flash_on_empty:
-                        self._flash_empty_input()
-                    return
             else:
                 normalized = self._normalize_line_endings_for_send(text)
-                normalized = append_crlf(normalized, le) if self.crlf_chk.isChecked() else normalized
-                data = normalized.encode(config.tx_encoding, errors="replace")
+                normalized = append_crlf(normalized, le) if crlf_on else normalized
+                data = normalized.encode(encoding, errors="replace")
+            self._send_cache = (options, text, data)
+            self._update_tx_byte_count(len(data))
         if data:
-            self.send_requested.emit(data, self.hex_chk.isChecked())
-            tx_history.add(self.input.toPlainText(), self.hex_chk.isChecked(), self.crlf_chk.isChecked())
+            self.send_requested.emit(data, hex_on)
+            tx_history.add(text, hex_on, crlf_on)
             self._history_items = tx_history.items
             self._history_index = -1
             self._history_draft = ""
-            self._update_tx_byte_count()
 
     def _flash_empty_input(self) -> None:
         self._input_wrap.setStyleSheet(
@@ -388,6 +395,7 @@ class SendPanel(QWidget):
         self._update_crlf_ghost()
 
     def _on_send_text_changed(self) -> None:
+        self._send_cache = None
         if self._syncing_input_text:
             return
         if self.hex_chk.isChecked():
@@ -438,8 +446,9 @@ class SendPanel(QWidget):
             size += len(config.tx_line_ending.encode(config.tx_encoding, errors="replace"))
         return size
 
-    def _update_tx_byte_count(self) -> None:
-        n = self._current_tx_bytes()
+    def _update_tx_byte_count(self, n: int | None = None) -> None:
+        if n is None:
+            n = self._current_tx_bytes()
         if n == 0:
             self._tx_bytes_label.hide()
         else:

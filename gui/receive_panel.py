@@ -9,9 +9,8 @@ from __future__ import annotations
 from bisect import bisect_left
 
 from collections import deque
-from itertools import islice
+from functools import lru_cache
 import re
-import time
 import logging
 
 from PySide6.QtCore import QElapsedTimer, QEasingCurve, QEvent, QPropertyAnimation, Qt, QTimer, Slot, Signal
@@ -60,7 +59,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from core.data_converter import bytes_to_ascii, bytes_to_hex, format_timestamp
+from core.data_converter import bytes_to_ascii, bytes_to_hex, format_timestamp, format_timestamp_ms
 from core.ansi_parser import parse_ansi_segments
 from utils.file_logger import save_text
 from utils.diagnostics import event as diagnostic_event
@@ -71,12 +70,17 @@ from gui.document_search import DocumentSearch
 from gui.keyword_highlighter import KeywordHighlighter, RX_TEXT_KIND, RX_PLAIN, RX_ANSI
 from gui.line_number_gutter import LineNumberGutter
 from gui.rounded_scroll_bar import RoundedScrollBar, configure_combo_popup
+from gui.selection_counter import SelectionCounter
 from utils.font_manager import (
     apply_display_fallbacks,
     get_default_font,
     get_display_font_css_stack,
     get_display_font_families,
 )
+
+
+_LINE_END = re.compile(rb"\r\n?|\n")
+_Line = tuple[str, bytes, bool, bool, bool]  # 时间戳、原始行、回显、显示时间戳、HEX
 
 
 class ReceivePanel(QWidget):
@@ -102,7 +106,7 @@ class ReceivePanel(QWidget):
         self._zoom_wheel_delta = 0
         self._line_click_timer = QElapsedTimer()
         self._line_click_held = False
-        self._lines: deque[tuple[str, bytes, bool, bool, bool]] = deque()
+        self._lines: deque[_Line] = deque()
         self._total_bytes = 0
         self._buffer_limit = self.BUFFER_DEFAULT_MB * 1024 * 1024
         self._ts_color = config.ts_color_dark if config.theme == "dark" else config.ts_color_light
@@ -113,10 +117,12 @@ class ReceivePanel(QWidget):
         self._echo_fmt = QTextCharFormat()
         self._echo_fmt.setForeground(QColor(FIXED_COLORS["echo"]))
         self._rx_hilights: list[dict] = []  # [{"color": "#FF0000", "texts": ["Error"], "fmt": QTextCharFormat}]
-        self._rendered = 0  # 已渲染到视图的行数
         self._encoding = "GBK"
-        self._line_buf = b""  # 行缓冲区：跨帧积累未完结的行数据
-        self._last_rx_ts_ms = 0  # 接收日志时间戳单调性保护（毫秒）
+        self._line_buf = bytearray()
+        self._line_scan = 0  # 未扫描的起点，允许末尾 CR 与下一帧 LF 配对
+        self._pending_end_ts = 0.0
+        # 仅为尚未判定的 CR 和 HEX 缓存中含换行的包保留计时信息。
+        self._pending_breaks: deque[tuple[int, float, float]] = deque()
         self._auto_save_enabled = False
         self._auto_log_fp = None
         self._auto_log_path = ""
@@ -381,7 +387,9 @@ class ReceivePanel(QWidget):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.addWidget(grp)
 
-        self.view.selectionChanged.connect(self._on_selection_changed)
+        self._selection_counter = SelectionCounter(
+            self.view, lambda: self._encoding, "\r\n", self._show_selection_size
+        )
         self.view.verticalScrollBar().valueChanged.connect(self._on_user_scroll)
         QTimer.singleShot(0, self._apply_view_wrap_mask)
 
@@ -414,13 +422,10 @@ class ReceivePanel(QWidget):
             lh,
         )
 
-    def _on_selection_changed(self) -> None:
-        text = self.view.textCursor().selectedText()
-        if not text:
+    def _show_selection_size(self, n: int | None) -> None:
+        if n is None:
             self._sel_label.hide()
             return
-        text = text.replace(" ", "\r\n")
-        n = len(text.encode(self._encoding, errors="replace"))
         self._sel_label.setText(f"选中: {n} Byte")
         self._sel_label.adjustSize()
         self._sel_label.show()
@@ -452,11 +457,13 @@ class ReceivePanel(QWidget):
         diagnostic_event(logging.INFO, f"清空接收区开始 mode=normal; blocks={self.view.document().blockCount()}; buffered_bytes={self._total_bytes}")
         self._reset_line_click()
         self._lines.clear()
-        self._line_buf = b""
+        self._line_buf.clear()
+        self._line_scan = 0
+        self._pending_breaks.clear()
+        self._pending_end_ts = 0.0
         self._flush_timer.stop()
         self._search_refresh_timer.stop()
         self._total_bytes = 0
-        self._rendered = 0
         self.view.clear()
         self.cleared.emit()
         diagnostic_event(logging.INFO, "清空接收区完成 mode=normal")
@@ -492,18 +499,11 @@ class ReceivePanel(QWidget):
         from pathlib import Path
         return Path(self._auto_log_path).name if self._auto_log_path else ""
 
-    def _auto_write_line(self, ts: str, data: bytes, is_echo: bool, ts_on: bool, hex_on: bool) -> None:
-        if not self.is_auto_saving():
-            return
-        if hex_on and not is_echo:
-            body = bytes_to_hex(data)
-        else:
-            log_data = data if is_echo else self._strip_line_ending(data)
-            body = self._decode_echo(log_data) if is_echo else self._decode(log_data)
-            if not is_echo and "\x1b" in body:
-                body, _segments = parse_ansi_segments(body)
-        line = f"[{ts}] {body}" if ts_on else body
-        if not self._auto_log_fp.write(line + "\n"):
+    def _write_log_parts(self, parts: list[str]) -> None:
+        writer = self._auto_log_fp
+        write_many = getattr(writer, "write_many", None)
+        ok = write_many(parts) if write_many else all(writer.write(part) for part in parts)
+        if not ok:
             self.stop_auto_save(close_writer=False)
 
     # ---------- 检索高亮 ----------
@@ -1037,15 +1037,11 @@ class ReceivePanel(QWidget):
 
     def _trim_by_buffer_limit(self) -> None:
         """字节超限时从头部弹出最旧行，直到回到限制内。"""
-        popped = 0
         while self._lines and (
             self._total_bytes > self._buffer_limit or len(self._lines) > self.MAX_HISTORY_LINES
         ):
             _ts, data, _is_echo, _ts_on, _hex_on = self._lines.popleft()
-            popped += 1
             self._total_bytes -= len(data)
-        if popped:
-            self._rendered = max(0, self._rendered - popped)
 
     # ---------- 时间戳颜色 ----------
     def set_ts_color(self, color_hex: str) -> None:
@@ -1081,47 +1077,30 @@ class ReceivePanel(QWidget):
             })
         self._keywords.set_rules(self._rx_hilights)
 
-    def _insert_ansi_segments(self, cursor, text: str, default_fmt: QTextCharFormat) -> None:
-        """Insert base text and ANSI formats; keywords are a display overlay."""
-        segments: list[tuple[int, int, QTextCharFormat]] = []
+    @staticmethod
+    @lru_cache(maxsize=256)
+    def _ansi_format(fg: str | None, bg: str | None, bold: bool) -> QTextCharFormat:
+        fmt = QTextCharFormat()
+        fmt.setProperty(RX_TEXT_KIND, RX_ANSI)
+        if fg:
+            fmt.setForeground(QColor(fg))
+        if bg:
+            fmt.setBackground(QColor(bg))
+        if bold:
+            fmt.setFontWeight(QFont.Weight.Bold)
+        return fmt
 
-        # ---- ANSI SGR 解析（先注册，重叠时优先） ----
-        if "\x1b" in text:
-            clean_text, ansi_raw = parse_ansi_segments(text)
-            for start, end, fmt_dict in ansi_raw:
-                fmt = QTextCharFormat()
-                fmt.setProperty(RX_TEXT_KIND, RX_ANSI)
-                if fmt_dict.get("fg"):
-                    fmt.setForeground(QColor(fmt_dict["fg"]))
-                if fmt_dict.get("bg"):
-                    fmt.setBackground(QColor(fmt_dict["bg"]))
-                if fmt_dict.get("bold"):
-                    fmt.setFontWeight(QFont.Weight.Bold)
-                segments.append((start, end, fmt))
-            text = clean_text  # 后续 render 用洁净文本
-
-        if not text:
-            return
-
-        if not segments:
-            cursor.insertText(text, default_fmt)
-            return
-        # 按 start 排序，同位置长匹配优先
-        segments.sort(key=lambda s: (s[0], -(s[1] - s[0])))
-        merged: list[tuple[int, int, QTextCharFormat]] = []
-        for s, e, f in segments:
-            if merged and s < merged[-1][1]:
-                continue  # 重叠，跳过
-            merged.append((s, e, f))
-        # 逐段插入
+    def _insert_ansi_segments(self, cursor: QTextCursor, text: str, segments: list) -> None:
+        # 解析器按顺序返回互不重叠的着色区间。
         pos = 0
-        for s, e, f in merged:
-            if s > pos:
-                cursor.insertText(text[pos:s], default_fmt)
-            cursor.insertText(text[s:e], f)
-            pos = e
+        for start, end, style in segments:
+            if start > pos:
+                cursor.insertText(text[pos:start], self._default_fmt)
+            fmt = self._ansi_format(style["fg"], style["bg"], style["bold"])
+            cursor.insertText(text[start:end], fmt)
+            pos = end
         if pos < len(text):
-            cursor.insertText(text[pos:], default_fmt)
+            cursor.insertText(text[pos:], self._default_fmt)
 
     # ---------- 数据追加 ----------
     def append_system_message(self, text: str) -> None:
@@ -1149,79 +1128,94 @@ class ReceivePanel(QWidget):
             return
         ts_on = self.ts_chk.isChecked()
         hex_on = self.hex_chk.isChecked()
-        raw_entries: list[tuple[str, bytes, bool, bool, bool]] = []
-
+        entries: list[_Line] = []
+        pending = self._line_buf
+        breaks = self._pending_breaks
+        style = config.ts_format if ts_on else ""
         for data, ts_read, sec_per_byte in chunks:
-            previous_len = len(self._line_buf)
-            self._line_buf += data
-            prefix_remaining = previous_len
-            current_consumed = 0
+            if not data:
+                continue
+            self._pending_end_ts = ts_read
+            if hex_on:
+                pending.extend(data)
+                if b"\r" in data or b"\n" in data:
+                    breaks.append((len(pending), ts_read, sec_per_byte))
+                continue
 
-            while not hex_on:
-                cr_idx = self._line_buf.find(b"\r")
-                lf_idx = self._line_buf.find(b"\n")
-                candidates = [idx for idx in (cr_idx, lf_idx) if idx >= 0]
-                idx = min(candidates) if candidates else -1
-                if idx < 0:
-                    break
-                if self._line_buf[idx] == 0x0D:
-                    if idx + 1 >= len(self._line_buf):
-                        break
-                    line_ending = b"\r\n" if self._line_buf[idx + 1] == 0x0A else b"\r"
-                else:
-                    line_ending = b"\n"
+            # 无跨帧前缀时直接切原 bytes。跨帧时只扫描新增部分，整包处理后一次移除已消费前缀。
+            if pending:
+                pending.extend(data)
+                raw = pending
+            else:
+                raw = data
+            size = len(raw)
+            limit = size - raw.endswith(b"\r")
+            start = 0
+            for match in _LINE_END.finditer(raw, self._line_scan, limit):
+                end = match.end()
+                ts = ""
+                if ts_on:
+                    # 独立 CR 或从 HEX 转回文本时，分隔符可能在旧包里。
+                    while breaks and breaks[0][0] < end:
+                        breaks.popleft()
+                    if breaks:
+                        stop, stamp, step = breaks[0]
+                        received = stamp - (stop - end) * step
+                    else:
+                        received = ts_read - (size - end) * sec_per_byte
+                    # 与尾包的 datetime.fromtimestamp 一致，只对小数秒做微秒舍入。
+                    # 整个 Unix 时间戳乘 10⁶ 会丢掉低位，使毫秒边界提前进位。
+                    seconds = int(received)
+                    micros = round((received - seconds) * 1_000_000)
+                    ts = format_timestamp_ms(seconds * 1000 + micros // 1000, style)
+                line_data = bytes(raw[start:end])
+                entries.append((ts, line_data, False, ts_on, False))
+                start = end
 
-                consumed = idx + len(line_ending)
-                current_part = max(0, consumed - prefix_remaining)
-                current_consumed += current_part
-                prefix_remaining = max(0, prefix_remaining - consumed)
-                raw_line = self._line_buf[:idx]
-                self._line_buf = self._line_buf[consumed:]
+            self._line_scan = limit - start
+            breaks.clear()
+            if limit < size:
+                breaks.append((size - start, ts_read, sec_per_byte))
+            if raw is pending:
+                if start:
+                    del pending[:start]
+            elif start < size:
+                pending.extend(raw[start:])
 
-                tail_gap = max(0, len(data) - current_consumed)
-                est_ms = int((ts_read - tail_gap * sec_per_byte) * 1000)
-                if est_ms <= self._last_rx_ts_ms:
-                    est_ms = self._last_rx_ts_ms + 1
-                self._last_rx_ts_ms = est_ms
-                ts = format_timestamp(est_ms / 1000.0, config.ts_format)
-                line_data = raw_line + line_ending
-                entry = (ts, line_data, False, ts_on, hex_on)
-                self._lines.append(entry)
-                self._total_bytes += len(line_data)
-                raw_entries.append(entry)
-                self._auto_write_line(ts, line_data, False, ts_on, hex_on)
-
-        if self._line_buf:
+        if pending:
             self._flush_timer.start(
                 RX_HEX_FLUSH_TIMEOUT_MS if hex_on else RX_TEXT_FLUSH_TIMEOUT_MS
             )
         else:
             self._flush_timer.stop()
-        if not raw_entries:
-            return
+        if entries:
+            self._append_received(entries)
+
+    def _append_received(self, entries: list[_Line]) -> None:
+        self._lines.extend(entries)
+        self._total_bytes += sum(len(entry[1]) for entry in entries)
         self._trim_by_buffer_limit()
         self._defer_search_refresh()
-        self._append_rich_lines(raw_entries)
-        self._rendered += len(raw_entries)
+        self._append_rich_lines(entries)
+
+    def flush_pending(self) -> None:
+        """会话结束或切换面板前，将尚未超时的末行写入原会话。"""
+        self._flush_timer.stop()
+        self._flush_partial_line()
 
     def _flush_partial_line(self) -> None:
         """超时将未换行的残留缓冲刷新到视图与历史。"""
         if not self._line_buf:
             return
-        partial = self._line_buf
-        self._line_buf = b""
-
-        ts = format_timestamp(time.time(), config.ts_format)
+        partial = bytes(self._line_buf)
+        self._line_buf.clear()
+        self._line_scan = 0
+        self._pending_breaks.clear()
         ts_on = self.ts_chk.isChecked()
         hex_on = self.hex_chk.isChecked()
-        self._lines.append((ts, partial, False, ts_on, hex_on))
-        self._total_bytes += len(partial)
-        self._trim_by_buffer_limit()
-        self._auto_write_line(ts, partial, False, ts_on, hex_on)
-
-        self._defer_search_refresh()
-        self._append_rich_lines([(ts, partial, False, ts_on, hex_on)])
-        self._rendered += 1
+        ts = format_timestamp(self._pending_end_ts, config.ts_format) if ts_on else ""
+        self._pending_end_ts = 0.0
+        self._append_received([(ts, partial, False, ts_on, hex_on)])
 
     # ---------- 发送回显 ----------
     def _decode_echo(self, data: bytes) -> str:
@@ -1247,13 +1241,14 @@ class ReceivePanel(QWidget):
         prefix = "HEX TX->>>" if force_hex else "TX->>>"
         echo_text = f"{prefix} {decoded}"
         echo_bytes = echo_text.encode("utf-8", errors="replace")
-        ts = format_timestamp(style=config.ts_format)
         ts_on = self.ts_chk.isChecked()
+        ts = format_timestamp(style=config.ts_format) if ts_on else ""
         hex_on = self.hex_chk.isChecked()
         self._lines.append((ts, echo_bytes, True, ts_on, hex_on))
         self._total_bytes += len(echo_bytes)
         self._trim_by_buffer_limit()
-        self._auto_write_line(ts, echo_bytes, True, ts_on, hex_on)
+        if self.is_auto_saving():
+            self._write_log_parts([f"[{ts}] {echo_text}\n" if ts_on else echo_text + "\n"])
 
         auto = self._should_auto_scroll()
         cursor = self.view.textCursor()
@@ -1265,7 +1260,6 @@ class ReceivePanel(QWidget):
         cursor.insertText(echo_text, self._echo_fmt)
         if auto:
             self._scroll_to_end()
-        self._rendered += 1
         self._highlight_search()
 
     def _decode(self, data: bytes) -> str:
@@ -1285,11 +1279,9 @@ class ReceivePanel(QWidget):
         sb = self.view.verticalScrollBar()
         saved = sb.value()
         self.view.clear()
-        self._rendered = 0
-        if not self._lines:
-            self._highlight_search()
-            return
-        self._render_backlog()
+        if self._lines:
+            self._append_rich_lines(self._lines, replay=True)
+        self._highlight_search()
         self._suppress_scroll_signal = True
         try:
             sb.setValue(min(saved, sb.maximum()))
@@ -1305,21 +1297,6 @@ class ReceivePanel(QWidget):
         self.view.setStyleSheet(f"font-size: {size}pt;")
         self._line_gutter.sync_metrics()
 
-    def _append_text_line(self, line: str, is_echo: bool = False) -> None:
-        """快速追加单行纯文本（无时间戳/HEX 时）。"""
-        line = line.expandtabs(self.DISPLAY_TAB_SIZE)
-        auto = self._should_auto_scroll()
-        cursor = self.view.textCursor()
-        cursor.movePosition(QTextCursor.MoveOperation.End)
-        if cursor.position() > 0:
-            cursor.insertText("\n", self._default_fmt)
-        if is_echo:
-            cursor.insertText(line, self._echo_fmt)
-        else:
-            self._insert_ansi_segments(cursor, line, self._default_fmt)
-        if auto:
-            self._scroll_to_end()
-
     @staticmethod
     def _strip_line_ending(data: bytes) -> bytes:
         """文本显示时去掉结尾 CR/LF，HEX 显示保留原始字节。"""
@@ -1329,69 +1306,93 @@ class ReceivePanel(QWidget):
             return data[:-1]
         return data
 
-    def _append_rich_lines(self, lines: list[tuple[str, bytes, bool, bool, bool]]) -> None:
-        """批量追加多行（按每行快照决定时间戳/HEX），避免历史回刷。"""
+    def _append_rich_lines(self, lines: list[_Line] | deque[_Line], *, replay: bool = False) -> None:
+        """普通行合并提交；混合行按样式分段。重建时仅使用快照，不重复写日志。"""
         auto = self._should_auto_scroll()
+        log_parts = [] if not replay and self.is_auto_saving() else None
         cursor = self.view.textCursor()
         cursor.movePosition(QTextCursor.MoveOperation.End)
         cursor.beginEditBlock()
         try:
-            inserted_plain_batch = False
-            plain_batch = all(not is_echo and not ts_on and not hex_on for _ts, _data, is_echo, ts_on, hex_on in lines)
-            if plain_batch:
-                bodies = [
-                    self._decode(self._strip_line_ending(data)).expandtabs(self.DISPLAY_TAB_SIZE)
-                    for _ts, data, _is_echo, _ts_on, _hex_on in lines
-                ]
-                if not any("\x1b" in body for body in bodies):
-                    text = "\n".join(bodies)
-                    if cursor.position() > 0:
-                        text = "\n" + text
-                    elif not any(bodies):
-                        text += "\n"
-                    cursor.insertText(text, self._default_fmt)
-                    inserted_plain_batch = True
-            if not inserted_plain_batch:
-                for ts, data, is_echo, ts_on, hex_on in lines:
-                    if cursor.position() > 0:
-                        cursor.insertText("\n", self._default_fmt)
-                    start_pos = cursor.position()
-                    if is_echo:
-                        body = self._decode_echo(data)
-                    elif hex_on:
-                        body = bytes_to_hex(data)
-                    else:
-                        body = self._decode(self._strip_line_ending(data))
-                    body = body.expandtabs(self.DISPLAY_TAB_SIZE)
-                    if ts_on:
-                        cursor.insertText(f"[{ts}] ", self._ts_fmt)
-                    if is_echo:
-                        cursor.insertText(body, self._echo_fmt)
-                    else:
-                        self._insert_ansi_segments(cursor, body, self._default_fmt)
-                    if cursor.position() == start_pos:
-                        cursor.insertBlock()
+            if not replay and all(
+                not is_echo and not ts_on and not hex_on and 27 not in data
+                for _ts, data, is_echo, ts_on, hex_on in lines
+            ):
+                bodies = [self._decode(self._strip_line_ending(row[1])) for row in lines]
+                if log_parts is not None:
+                    log_parts.extend(body + "\n" for body in bodies)
+                text = "\n".join(bodies)
+                if "\t" in text:
+                    text = text.expandtabs(self.DISPLAY_TAB_SIZE)
+                if cursor.position() > 0:
+                    text = "\n" + text
+                elif not any(bodies):
+                    text += "\n"
+                cursor.insertText(text, self._default_fmt)
+            else:
+                # 旧版纯文本历史重建仅在已有内容时插入换行；混合批的空行另占一块。
+                empty_block = not replay or any(row[3] or row[4] for row in lines)
+                self._insert_mixed_lines(cursor, lines, log_parts, empty_block)
         finally:
             cursor.endEditBlock()
+        if log_parts:
+            self._write_log_parts(log_parts)
         if auto:
             self._scroll_to_end()
 
-    def _render_backlog(self) -> None:
-        """渲染尚未绘制的历史行（用于重建）。"""
-        backlog = list(islice(self._lines, self._rendered, None))
-        if not backlog:
-            return
-        if all((not ts_on and not hex_on) for _, _, _, ts_on, hex_on in backlog):
-            for ts, data, is_echo, _ts_on, _hex_on in backlog:
-                text_data = data if is_echo else self._strip_line_ending(data)
-                line_text = self._decode_echo(text_data) if is_echo else self._decode(text_data)
-                self._append_text_line(line_text, is_echo=is_echo)
-        else:
-            self._append_rich_lines(backlog)
-        self._rendered = len(self._lines)
-        if self._should_auto_scroll():
-            self._scroll_to_end()
-        self._highlight_search()
+    def _insert_mixed_lines(
+        self, cursor: QTextCursor, lines: list[_Line] | deque[_Line],
+        log_parts: list[str] | None, empty_block: bool,
+    ) -> None:
+        plain: list[str] = []
+
+        def flush_plain() -> None:
+            if plain:
+                cursor.insertText("".join(plain), self._default_fmt)
+                plain.clear()
+
+        has_text = cursor.position() > 0
+        for ts, data, is_echo, ts_on, hex_on in lines:
+            if has_text:
+                plain.append("\n")
+            if is_echo:
+                raw = self._decode_echo(data)
+            elif hex_on:
+                raw = bytes_to_hex(data)
+            else:
+                raw = self._decode(self._strip_line_ending(data))
+
+            body = raw.expandtabs(self.DISPLAY_TAB_SIZE) if "\t" in raw else raw
+            segments = None
+            log_body = raw
+            if not is_echo and "\x1b" in raw:
+                body, segments = parse_ansi_segments(body)
+                if log_parts is not None:
+                    # 显示在剥离 ANSI 前按原始列展开 Tab，日志始终保留 Tab。
+                    log_body = parse_ansi_segments(raw)[0] if "\t" in raw else body
+
+            prefix = f"[{ts}] " if ts_on else ""
+            if log_parts is not None:
+                log_parts.append(prefix + log_body + "\n")
+            if ts_on:
+                flush_plain()
+                cursor.insertText(prefix, self._ts_fmt)
+            if is_echo:
+                flush_plain()
+                cursor.insertText(body, self._echo_fmt)
+            elif segments:
+                flush_plain()
+                self._insert_ansi_segments(cursor, body, segments)
+            elif body:
+                plain.append(body)
+            elif not ts_on and empty_block:
+                flush_plain()
+                cursor.insertBlock()
+            has_text = has_text or ts_on or bool(body) or empty_block
+            # 重建超长历史时，限制临时字符串个数。
+            if len(plain) >= 2048:
+                flush_plain()
+        flush_plain()
 
     # ---------- 滚动模式 ----------
     def set_scroll_mode(self, mode: str) -> None:

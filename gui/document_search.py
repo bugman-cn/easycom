@@ -141,10 +141,13 @@ class DocumentSearch(QObject):
         self._task_version = self._version
         self._task_length = self.doc.characterCount() - 1
         self._task_append_only = True
-        # A capped cache may lack older matches needed after an edit. Refill it
-        # from the end instead of incorrectly treating its retained prefix as complete.
-        self._from = 0 if self.limited or self._pattern.multiline else self._dirty
-        self._base = [span for span in self.matches if span[1] <= self._from]
+        # 追加时，若完整的最近 N 条仍在修改位置之前，丢弃的旧结果不会再进入窗口。
+        # 覆盖、删除或命中所在段落改变使缓存不足时，仍需回扫补齐。
+        prefix = bisect_right(self._ends, self._dirty)
+        self._base_limited = self.limited and prefix == RX_SEARCH_MAX_MATCHES and not self._pattern.multiline
+        rescan = self._pattern.multiline or (self.limited and not self._base_limited)
+        self._from = 0 if rescan else self._dirty
+        self._base = [] if rescan else self.matches[:prefix]
         self._dirty = None
         self._found = deque(maxlen=RX_SEARCH_MAX_MATCHES + 1)
         self._task = self._scan()
@@ -271,7 +274,7 @@ class DocumentSearch(QObject):
                 self._dirty = 0
             else:
                 spans = self._base + list(self._found)
-                self.limited = len(spans) > RX_SEARCH_MAX_MATCHES
+                self.limited = self._base_limited or len(spans) > RX_SEARCH_MAX_MATCHES
                 spans = spans[-RX_SEARCH_MAX_MATCHES:]
                 if self._task_dirty is not None:
                     spans = [span for span in spans if span[1] <= self._task_dirty]

@@ -30,10 +30,25 @@ class AsyncLogWriter:
     def write(self, text: str) -> bool:
         if not text:
             return True
+        return self._enqueue(text, None)
+
+    def write_many(self, parts: list[str]) -> bool:
+        """合并同批文本，容量不足时只接收仍能完整写入的前缀。"""
+        if not parts:
+            return True
+        return self._enqueue("".join(parts), parts)
+
+    def _enqueue(self, text: str, parts: list[str] | None) -> bool:
         with self._condition:
             if self._closing or self._error:
                 return False
             if self._pending_chars + len(text) > self.MAX_PENDING_CHARS:
+                if parts:
+                    for part in parts:
+                        if self._pending_chars + len(part) > self.MAX_PENDING_CHARS:
+                            break
+                        self._chunks.append(part)
+                        self._pending_chars += len(part)
                 self._error = "自动保存写入队列已满"
                 self._condition.notify_all()
                 return False
@@ -50,33 +65,39 @@ class AsyncLogWriter:
         with self._condition:
             return self._error
 
-    def close(self, timeout: float = 5.0) -> bool:
+    def is_finished(self) -> bool:
+        return not self._thread.is_alive()
+
+    def request_close(self) -> None:
         with self._condition:
             self._closing = True
             self._condition.notify_all()
+
+    def close(self, timeout: float = 5.0) -> bool:
+        self.request_close()
         self._thread.join(timeout)
         return not self._thread.is_alive() and not self.error_message()
 
     def _run(self) -> None:
-        last_flush = time.monotonic()
+        flush_at = None
         try:
             while True:
                 with self._condition:
                     if not self._chunks and not self._closing:
-                        self._condition.wait(self.FLUSH_INTERVAL_S)
-                    chunks = list(self._chunks)
-                    self._chunks.clear()
+                        wait = None if flush_at is None else max(0.0, flush_at - time.monotonic())
+                        self._condition.wait(wait)
+                    chunks, self._chunks = self._chunks, deque()
                     chars = self._pending_chars
                     self._pending_chars = 0
                     closing = self._closing
                 if chunks:
+                    if flush_at is None:
+                        flush_at = time.monotonic() + self.FLUSH_INTERVAL_S
                     self._fp.write("".join(chunks))
-                now = time.monotonic()
-                if chunks and (chars >= 64 * 1024 or now - last_flush >= self.FLUSH_INTERVAL_S):
+                if closing or chars >= 64 * 1024 or (flush_at is not None and time.monotonic() >= flush_at):
                     self._fp.flush()
-                    last_flush = now
+                    flush_at = None
                 if closing:
-                    self._fp.flush()
                     self._fp.close()
                     return
         except Exception as exc:

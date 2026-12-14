@@ -79,27 +79,21 @@ class LineNumberGutter(QWidget):
         else:
             self.update(0, rect.y(), self.width(), rect.height())
 
-    def _highlighted_blocks(self) -> set[int]:
+    def _highlighted_blocks(self) -> range:
         if not self._editor.hasFocus():
-            return set()
+            return range(0)
         cursor = self._editor.textCursor()
         if cursor.isNull():
-            return set()
+            return range(0)
         if not cursor.hasSelection():
-            return {cursor.blockNumber()}
+            current = cursor.blockNumber()
+            return range(current, current + 1)
 
+        # 选区连续，按首尾逻辑行判断可见行即可。末端落在下一行行首时不包含该行。
         doc = self._editor.document()
-        start = min(cursor.selectionStart(), cursor.selectionEnd())
-        end = max(cursor.selectionStart(), cursor.selectionEnd())
-        if end > start:
-            end -= 1
-
-        block = doc.findBlock(start)
-        highlighted: set[int] = set()
-        while block.isValid() and block.position() <= end:
-            highlighted.add(block.blockNumber())
-            block = block.next()
-        return highlighted
+        first = doc.findBlock(cursor.selectionStart()).blockNumber()
+        last = doc.findBlock(cursor.selectionEnd() - 1).blockNumber()
+        return range(first, last + 1)
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)

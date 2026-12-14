@@ -20,7 +20,7 @@ from config.layout import (
     STATUS_TEXT_HEIGHT_EXTRA,
     STATUS_TEXT_WIDTH_EXTRA,
 )
-from config.runtime import STATUS_MARQUEE_INTERVAL_MS
+from config.runtime import STATUS_COUNTER_INTERVAL_MS, STATUS_MARQUEE_INTERVAL_MS
 from gui.emoji_button import get_emoji_icon_path
 from gui.hover_popup import HoverPopup
 
@@ -182,6 +182,13 @@ class StatusBar(QWidget):
         super().__init__(parent)
         self._rx_total = 0
         self._tx_total = 0
+        self._counter_timer = QTimer(self)
+        self._counter_timer.setSingleShot(True)
+        self._counter_timer.setInterval(STATUS_COUNTER_INTERVAL_MS)
+        self._counter_timer.timeout.connect(self._refresh)
+        self._tx_busy_timer = QTimer(self)
+        self._tx_busy_timer.setSingleShot(True)
+        self._tx_busy_timer.timeout.connect(self._refresh)
         self._buffer_limit = config.buffer_size_mb * _MB
         self._left_full_text = ""
         self._left_display_text = ""
@@ -242,12 +249,18 @@ class StatusBar(QWidget):
     def add_rx(self, n: int) -> None:
         if n > 0:
             self._rx_total += n
-            self._refresh()
+            if not self._counter_timer.isActive():
+                self._counter_timer.start()
 
     def add_tx(self, n: int) -> None:
         if n > 0:
             self._tx_total += n
-            self._refresh()
+            if not self._counter_timer.isActive():
+                self._counter_timer.start()
+
+    def show_tx_busy(self) -> None:
+        self._tx_busy_timer.start(2000)
+        self._refresh()
 
     def reset_counters(self) -> None:
         self._rx_total = 0
@@ -307,9 +320,12 @@ class StatusBar(QWidget):
 
     # ---------- internal ----------
     def _refresh(self) -> None:
+        self._counter_timer.stop()
         pct = (self._rx_total / self._buffer_limit * 100) if self._buffer_limit > 0 else 0.0
         buf_mb = self._buffer_limit / _MB
         text = f"RX:{self._rx_total} B({pct:.2f}%) TX:{self._tx_total} B"
+        if self._tx_busy_timer.isActive():
+            text = "发送队列已满，本次未发送  " + text
         self._label.setText(text)
         self._label_popup._text = (
             f"接收:{self._rx_total} Byte({pct:.2f}%)-{buf_mb:.0f} MB\n"

@@ -41,11 +41,17 @@ from config.app_config import config, rx_color_hilight, get_config_dir, get_runt
 from config.runtime import (
     ANIMATION_ENABLED,
     AUTO_RECONNECT_INTERVAL_MS,
+    FILE_LOG_CLOSE_TIMEOUT_S,
     LOG_HEALTH_CHECK_INTERVAL_MS,
     PANEL_ANIMATION_DURATION_MS,
     RX_DRAIN_BUDGET_MS,
     RX_DRAIN_INTERVAL_MS,
+    RX_DRAIN_INITIAL_BYTES,
     RX_DRAIN_MAX_BYTES,
+    RX_DRAIN_MAX_CHUNKS,
+    RX_DRAIN_MIN_BYTES,
+    TERMINAL_RX_PENDING_BYTES,
+    TERMINAL_RX_SLICE_BUDGET_MS,
     RX_BACKLOG_WARNING_BYTES,
     SNAP_HOVER_INTERVAL_MS,
     SPLITTER_SAVE_DEBOUNCE_MS,
@@ -80,7 +86,7 @@ from gui.ext_cmd_panel import ExtCmdPanel
 from gui.auto_save_dialog import AutoSaveDialog
 from gui.themed_dialog import ThemedDialog
 from gui.keyword_config_dialog import KeywordConfigDialog
-from utils.file_logger import ensure_dir, open_auto_log_file
+from utils.file_logger import AsyncLogWriter, ensure_dir, open_auto_log_file
 from utils import diagnostics
 import shutil
 
@@ -158,6 +164,9 @@ class MainWindow(QMainWindow):
         self._rx_drain_timer = QTimer(self)
         self._rx_drain_timer.setSingleShot(True)
         self._rx_drain_timer.timeout.connect(self._drain_received)
+        self._rx_batch_bytes = RX_DRAIN_INITIAL_BYTES
+        self._pending_mode: str | None = None
+        self._bytes_before_switch = 0
         # 无边框窗口，使用自定义 TitleBar 完全跟随主题
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -174,13 +183,16 @@ class MainWindow(QMainWindow):
         self._update_dialog = None
         self._pending_reconfigure = None
         self._lifecycle_timer = QTimer(self)
-        self._lifecycle_timer.setInterval(100)
+        self._lifecycle_timer.setInterval(50)
         self._lifecycle_timer.timeout.connect(self._finish_lifecycle_transition)
         self._port_info = ""
         self._auto_session_open = False
         self._auto_session_path = ""
         self._last_auto_session_path = ""
         self._auto_log_writer = None
+        self._finishing_logs: dict[AsyncLogWriter, float] = {}
+        self._auto_log_error = ""
+        self._serial_stop_started = 0.0
         self._auto_log_health_timer = QTimer(self)
         self._auto_log_health_timer.setInterval(LOG_HEALTH_CHECK_INTERVAL_MS)
         self._auto_log_health_timer.timeout.connect(self._check_auto_log_writer)
@@ -879,12 +891,19 @@ class MainWindow(QMainWindow):
 
     def _on_serial_mode_toggled(self, enabled: bool) -> None:
         target_mode = "terminal" if enabled else "normal"
-        if config.serial_mode == target_mode:
+        if self._closing or config.serial_mode == target_mode:
+            self._pending_mode = None
             return
-        self._switch_serial_mode(target_mode)
+        # 按点击时的队列边界切换。旧数据仍分片处理，新数据留给目标面板。
+        self._pending_mode = target_mode
+        self._bytes_before_switch = self.worker.pending_received_bytes()
+        self._schedule_rx_drain()
 
     def _switch_serial_mode(self, mode: str) -> None:
         src_mode = config.serial_mode
+        if src_mode != mode:
+            self._flush_panel()
+            self._rx_batch_bytes = RX_DRAIN_INITIAL_BYTES
         terminal_panel = self._ensure_terminal_panel() if src_mode == "terminal" or mode == "terminal" else None
         inherit_search_enabled = (
             terminal_panel.is_search_enabled()
@@ -951,6 +970,7 @@ class MainWindow(QMainWindow):
 
     def update_blocked(self) -> bool:
         return (self._closing or self.worker.is_open() or self.worker.is_busy()
+                or self._lifecycle_timer.isActive() or bool(self._finishing_logs)
                 or self.send_panel.auto_chk.isChecked() or self._auto_reconnect_timer.isActive()
                 or self._reconfig_in_progress or self._pending_reconfigure is not None)
 
@@ -1046,6 +1066,8 @@ class MainWindow(QMainWindow):
 
         self.worker.received_ready.connect(self._schedule_rx_drain)
         self.worker.sent.connect(self.status_bar.add_tx)
+        self.worker.echo_requested.connect(self._on_tx_echo)
+        self.send_panel.set_auto_send_ready(self.worker.tx_idle)
         self.worker.state_changed.connect(self._on_state_changed)
 
         self.send_panel.send_clicked.connect(self._on_send_clicked)
@@ -1067,37 +1089,95 @@ class MainWindow(QMainWindow):
 
     def _drain_received(self, force: bool = False) -> None:
         pending = self.worker.pending_received_bytes()
+        terminal = self._ensure_terminal_panel() if config.serial_mode == "terminal" else None
         if pending >= RX_BACKLOG_WARNING_BYTES:
             diagnostics.event(logging.WARNING, f"接收队列积压 bytes={pending}; mode={config.serial_mode}", key="rx.backlog")
         else:
             diagnostics.recover("rx.backlog")
-        deadline = float("inf") if force else time.perf_counter() + RX_DRAIN_BUDGET_MS / 1000.0
-        has_more = False
-        while time.perf_counter() < deadline:
-            max_bytes = 1024 * 1024 if force else RX_DRAIN_MAX_BYTES
-            chunks, has_more = self.worker.take_received(max_bytes)
+        # 切换时只处理调用前已在队列中的字节，持续输入不会拖住切换。
+        budget = RX_DRAIN_BUDGET_MS / 1000.0
+        deadline = time.perf_counter() + budget
+        remaining = pending if force else min(pending, RX_DRAIN_MAX_BYTES)
+        if self._pending_mode is not None:
+            remaining = min(remaining, self._bytes_before_switch)
+        has_more = pending > 0
+        received = 0
+        delay = RX_DRAIN_INTERVAL_MS
+        while remaining > 0:
+            start = time.perf_counter()
+            if not force and received and start >= deadline:
+                break
+            if terminal is not None:
+                # 终端有独立的刷新定时器，限制搬入二级缓冲的数据量。
+                space = TERMINAL_RX_PENDING_BYTES - terminal.pending_bytes()
+                if not force and space <= 0:
+                    delay = TERMINAL_RX_SLICE_BUDGET_MS
+                    break
+                limit = RX_DRAIN_MAX_BYTES if force else space
+            else:
+                limit = RX_DRAIN_MAX_BYTES if force else self._rx_batch_bytes
+            chunks, has_more = self.worker.take_received(min(remaining, limit), RX_DRAIN_MAX_CHUNKS)
             if not chunks:
                 break
-            if config.serial_mode == "terminal":
-                self._ensure_terminal_panel().append_chunks(chunks)
+            size = sum(len(data) for data, _ts, _spb in chunks)
+            remaining -= size
+            received += size
+            if terminal is not None:
+                terminal.append_chunks(chunks)
+                if force and terminal.pending_bytes() >= TERMINAL_RX_PENDING_BYTES:
+                    terminal.flush_pending()
             else:
                 self.receive_panel.append_chunks(chunks)
-            self.status_bar.add_rx(sum(len(data) for data, _ts, _spb in chunks))
+                # 目标为半个预算。短行、时间戳和 ANSI 会显著改变每字节成本。
+                if not force:
+                    elapsed = time.perf_counter() - start
+                    if elapsed > budget / 2:
+                        estimate = int(size * budget / (2 * elapsed))
+                        self._rx_batch_bytes = max(RX_DRAIN_MIN_BYTES, estimate)
+                    elif size == limit and elapsed < budget / 4:
+                        self._rx_batch_bytes = min(RX_DRAIN_INITIAL_BYTES * 2, limit * 2)
+                    if time.perf_counter() + elapsed >= deadline:
+                        break
             if not has_more:
                 break
-        if has_more and not force:
-            self._rx_drain_timer.start(RX_DRAIN_INTERVAL_MS)
+        if received:
+            self.status_bar.add_rx(received)
+        if self._pending_mode is not None:
+            self._bytes_before_switch -= received
+            if self._bytes_before_switch == 0:
+                if not force and terminal is not None and terminal.has_pending_work():
+                    self._rx_drain_timer.start(TERMINAL_RX_SLICE_BUDGET_MS)
+                    return
+                target, self._pending_mode = self._pending_mode, None
+                self._switch_serial_mode(target)
+        if has_more:
+            self._rx_drain_timer.start(delay)
+
+    def _flush_received(self) -> None:
+        """改变编码或日志归属时，按切换前的模式排空已有输入。"""
+        self._rx_drain_timer.stop()
+        if self._pending_mode is not None:
+            self._drain_received(force=True)
+        self._drain_received(force=True)
+        self._flush_panel()
+
+    def _flush_panel(self) -> None:
+        if config.serial_mode == "terminal":
+            self._ensure_terminal_panel().flush_pending()
+        else:
+            self.receive_panel.flush_pending()
 
     def _on_open(self, cfg: dict) -> None:
-        if self._closing:
+        if self._closing or self._lifecycle_timer.isActive():
             return
         self._pending_reconfigure = None
         self._stop_auto_reconnect()
         self._reconfig_in_progress = False
         self._stop_auto_save_session()
         self._port_info = f"{cfg['port']}@{cfg['baudrate']}bps"
-        ok = self.worker.open(**cfg)
-        if not ok:
+        if self.worker.open_async(**cfg):
+            self.config_panel.set_reconnecting(True)
+        else:
             self.config_panel.set_connected(False)
 
     def _on_close(self) -> None:
@@ -1105,17 +1185,19 @@ class MainWindow(QMainWindow):
         self._reconfig_in_progress = False
         self.config_panel.set_reconnecting(False)
         self._stop_auto_reconnect()
-        self.worker.close()
+        self.worker.close(timeout_ms=0)
 
     def _on_send(self, data: bytes, force_hex: bool = False) -> None:
         """发送数据：检查串口是否打开，未打开时闪烁红色提示。"""
         if not self.worker.is_open():
             self.config_panel.flash_port_not_open()
             return
-        self.worker.send(data)
-        if config.serial_mode == "terminal":
-            return
-        if config.tx_echo_enabled:
+        echo = config.serial_mode != "terminal" and config.tx_echo_enabled
+        if data and not self.worker.send(data, echo=echo, force_hex=force_hex):
+            self.status_bar.show_tx_busy()
+
+    def _on_tx_echo(self, data: bytes, force_hex: bool) -> None:
+        if config.serial_mode != "terminal":
             self.receive_panel.echo_send(data, force_hex=force_hex)
 
     def _on_send_clicked(self) -> None:
@@ -1127,6 +1209,8 @@ class MainWindow(QMainWindow):
         if self._closing:
             return
         was_connected = self._last_connected
+        if not connected and message.startswith("打开失败"):
+            self._reconfig_in_progress = False
         self.config_panel.set_connected(connected)
         if self.terminal_receive_panel is not None:
             self.terminal_receive_panel.set_connected(connected)
@@ -1142,7 +1226,7 @@ class MainWindow(QMainWindow):
                 diagnostics.event(logging.WARNING, f"自动重连开始: {message}")
                 # 自动重连模式：不弹窗，输出断开原因并进入扫描阶段
                 self._append_system_message(f"[自动重连] 串口断开: {message}")
-                self.config_panel.refresh_port_status()
+                self.config_panel.refresh_ports()
                 self._auto_reconnect_attempts = 0
                 self._auto_reconnect_scanning = True
                 self._auto_reconnect_scan_ticks = 0
@@ -1168,14 +1252,15 @@ class MainWindow(QMainWindow):
             self._reconfig_in_progress = False
             if config.serial_mode == "terminal":
                 self._ensure_terminal_panel().focus_edit()
-        else:
-            if not self._reconfig_in_progress:
-                self._stop_auto_save_session()
         if not connected:
             self.send_panel.stop_timer()
+            self.config_panel.set_transition_active(True)
+            self._serial_stop_started = time.monotonic()
+            self._lifecycle_timer.start()
             if not self._reconfig_in_progress:
                 self._port_info = ""
-        self._sync_auto_save_status_text(connected)
+        if connected or not self._auto_session_open:
+            self._sync_auto_save_status_text(connected)
         self._last_connected = connected
 
     def _show_serial_error(self, title: str, message: str) -> None:
@@ -1206,14 +1291,14 @@ class MainWindow(QMainWindow):
         self._auto_reconnect_scan_ticks = 0
 
     def _on_auto_reconnect_tick(self) -> None:
-        if self._closing or self.worker.is_busy():
+        if self._closing or self.worker.is_busy() or self._lifecycle_timer.isActive():
             return
         cfg = self.config_panel.get_config()
         port = cfg["port"]
         if self._auto_reconnect_scanning:
             # 扫描阶段：静默检测设备是否恢复，每 10s 输出一次状态
-            available = {p[1] for p in SerialWorker.list_ports()}
-            if port not in available:
+            self.config_panel.refresh_ports()
+            if not self.config_panel.has_port(port):
                 self._auto_reconnect_scan_ticks += 1
                 scan_interval_s = AUTO_RECONNECT_INTERVAL_MS / 1000
                 if self._auto_reconnect_scan_ticks % max(1, int(10 / scan_interval_s)) == 0:
@@ -1248,26 +1333,48 @@ class MainWindow(QMainWindow):
             return
         self._stop_auto_reconnect()
         self._reconfig_in_progress = True
-        if not self.worker.close():
-            self._pending_reconfigure = cfg
-            self._lifecycle_timer.start()
-            return
-        self._port_info = f"{cfg['port']}@{cfg['baudrate']}bps"
-        ok = self.worker.open(**cfg)
-        if not ok:
-            self._reconfig_in_progress = False
-            self.config_panel.set_connected(False)
+        self._pending_reconfigure = cfg
+        self.worker.close(timeout_ms=0)
+
+    def _connection_drained(self) -> bool:
+        if self.worker.is_busy():
+            if self._serial_stop_started and time.monotonic() - self._serial_stop_started >= 2:
+                diagnostics.event(logging.ERROR, "等待串口线程停止超时", key="serial.stop_timeout")
+                self._serial_stop_started = 0.0
+            return False
+        diagnostics.recover("serial.stop_timeout")
+        if self._pending_mode is not None or self.worker.pending_received_bytes():
+            self._schedule_rx_drain()
+            return False
+        if self.terminal_receive_panel is not None and self.terminal_receive_panel.has_pending_work():
+            return False
+        self._rx_drain_timer.stop()
+        if self._closing or not self._reconfig_in_progress:
+            if self.terminal_receive_panel is not None:
+                self.terminal_receive_panel.finish_stream()
+            self.receive_panel.flush_pending()
+            self._stop_auto_save_session()
+        self._reap_logs()
+        return not self._finishing_logs
 
     def _finish_lifecycle_transition(self) -> None:
-        if self.worker.is_busy():
+        if not self._connection_drained():
             return
         self._lifecycle_timer.stop()
+        self.config_panel.set_transition_active(False)
         if self._closing:
             self.close()
         elif self._pending_reconfigure is not None:
             cfg = self._pending_reconfigure
             self._pending_reconfigure = None
-            self._on_reconfigure(cfg)
+            self._port_info = f"{cfg['port']}@{cfg['baudrate']}bps"
+            if self.worker.open_async(**cfg):
+                self.config_panel.set_reconnecting(True)
+            else:
+                self._reconfig_in_progress = False
+                self._stop_auto_save_session()
+        else:
+            self._sync_auto_save_status_text(False)
 
     # ---------- 窗口事件 ----------
     def eventFilter(self, watched, event) -> bool:
@@ -1281,11 +1388,16 @@ class MainWindow(QMainWindow):
 
     # ---------- 关闭清理 ----------
     def closeEvent(self, event) -> None:
+        first_request = not self._closing
         self._closing = True
         self._pending_reconfigure = None
         self._stop_auto_reconnect()
         self.send_panel.stop_timer()
-        if not self.worker.close():
+        if first_request:
+            self._serial_stop_started = time.monotonic()
+            self.worker.close(timeout_ms=0)
+        if not self._connection_drained():
+            self.config_panel.set_transition_active(True)
             self.status_bar.set_connected(False, "正在等待串口线程结束…", "")
             self._lifecycle_timer.start()
             event.ignore()
@@ -1295,9 +1407,6 @@ class MainWindow(QMainWindow):
             self._set_keep_awake(False)
             self.send_panel.stop_timer()
             self.receive_panel._flush_history_save()
-            self._rx_drain_timer.stop()
-            self._drain_received(force=True)
-            self._stop_auto_save_session()
         except Exception as e:
             diagnostics.event(logging.ERROR, "关闭清理异常", exc_info=True)
             QMessageBox.warning(self, "关闭异常", str(e))
@@ -1447,6 +1556,8 @@ class MainWindow(QMainWindow):
 
     def _on_encoding_menu_changed(self, encoding: str) -> None:
         """编码菜单项被选中，更新接收区编码。"""
+        if config.serial_mode == "terminal" and encoding != config.encoding:
+            self._flush_received()
         self._sync_encoding_menu_marker(encoding)
         self.receive_panel.set_encoding(encoding)
 
@@ -1480,9 +1591,13 @@ class MainWindow(QMainWindow):
             config.auto_save_enabled = False
 
         if not config.auto_save_enabled:
+            if self._auto_session_open:
+                self._flush_received()
             self._stop_auto_save_session()
+            self._auto_log_error = ""
             self._last_auto_session_path = ""
         elif self.worker.is_open() and not self._auto_session_open:
+            self._flush_received()
             self._ensure_auto_save_session()
         self._sync_auto_save_status_text(self.worker.is_open())
 
@@ -1520,6 +1635,9 @@ class MainWindow(QMainWindow):
     def _sync_auto_save_status_text(self, connected: bool) -> None:
         if not config.auto_save_enabled:
             self.status_bar.set_auto_save_status("")
+            return
+        if self._auto_log_error:
+            self.status_bar.set_auto_save_status("⚠自动保存失败", f"⚠自动保存失败: {self._auto_log_error}")
             return
         if connected and self._auto_session_path:
             self.status_bar.set_auto_save_status(
@@ -1559,35 +1677,54 @@ class MainWindow(QMainWindow):
         else:
             self.receive_panel.start_auto_save(str(path), writer)
         self._auto_log_writer = writer
+        self._auto_log_error = ""
         self._auto_log_health_timer.start()
         self._auto_session_open = True
         self._auto_session_path = str(path)
         self._last_auto_session_path = str(path)
 
     def _stop_auto_save_session(self) -> None:
-        self._auto_log_health_timer.stop()
+        if self._auto_log_writer is None:
+            return
         self.receive_panel.stop_auto_save(close_writer=False)
         if self.terminal_receive_panel is not None:
             self.terminal_receive_panel.stop_auto_save(close_writer=False)
         writer = self._auto_log_writer
         self._auto_log_writer = None
-        if writer is not None:
-            if not writer.close():
-                diagnostics.event(logging.ERROR, f"接收自动保存未完成: {writer.error_message() or '停止超时'}", key="auto_save.close")
+        writer.request_close()
+        self._finishing_logs[writer] = time.monotonic() + FILE_LOG_CLOSE_TIMEOUT_S
         self._auto_session_open = False
         self._auto_session_path = ""
 
+    def _reap_logs(self) -> None:
+        for writer, deadline in list(self._finishing_logs.items()):
+            if writer.is_finished():
+                error = writer.error_message()
+            elif time.monotonic() >= deadline:
+                error = "日志关闭超时"
+            else:
+                continue
+            del self._finishing_logs[writer]
+            if error:
+                diagnostics.event(logging.ERROR, f"接收自动保存未完成: {error}", key="auto_save.close")
+                if not self._auto_session_open and config.auto_save_enabled:
+                    self._auto_log_error = error
+                    self._sync_auto_save_status_text(False)
+
     def _check_auto_log_writer(self) -> None:
+        self._reap_logs()
         writer = self._auto_log_writer
         if writer is None:
-            self._auto_log_health_timer.stop()
+            if not self._finishing_logs:
+                self._auto_log_health_timer.stop()
             return
         error = writer.error_message()
         if not error:
             return
         diagnostics.event(logging.ERROR, f"接收自动保存失败: {error}", key="auto_save.write")
+        self._auto_log_error = error
         self._stop_auto_save_session()
-        self.status_bar.set_auto_save_status("⚠自动保存失败", f"⚠自动保存失败: {error}")
+        self._sync_auto_save_status_text(False)
 
     def restore_ext_cmd_state(self) -> None:
         """主窗口首帧显示后再恢复扩展命令内容。"""

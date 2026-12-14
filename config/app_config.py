@@ -459,6 +459,7 @@ class TxHistory:
         self._dir = _CONFIG_DIR / "tx-history"
         self._path = self._dir / "history.json"
         self._items: list[dict] = []
+        self._persist_failed = False
         self._load()
 
     @property
@@ -476,6 +477,13 @@ class TxHistory:
         if s == "":
             return
         key = self._entry_key(s, hex_enabled, crlf_enabled)
+        if self._items:
+            first = self._items[0]
+            if self._entry_key(first["text"], first["hex"], first["crlf"]) == key:
+                # 定时发送常常重复首条。只有上一次落盘失败时才需要重试。
+                if self._persist_failed:
+                    self._persist()
+                return
         # 仅移出完全相同组合，HEX/CRLF 变体互不覆盖
         self._items = [
             it for it in self._items
@@ -536,12 +544,13 @@ class TxHistory:
             pass
 
     def _persist(self) -> None:
-        self._dir.mkdir(parents=True, exist_ok=True)
         try:
+            self._dir.mkdir(parents=True, exist_ok=True)
             with open(self._path, "w", encoding="utf-8") as f:
                 json.dump(self._items, f, indent=2, ensure_ascii=False)
+            self._persist_failed = False
         except Exception:
-            pass
+            self._persist_failed = True
 
 
 # ---------- 接收文本颜色高亮 --------------------------
