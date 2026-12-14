@@ -83,6 +83,7 @@ from gui.send_panel import SendPanel
 from gui.serial_config_panel import SerialConfigPanel
 from gui.status_bar import StatusBar
 from gui.title_bar import ChoiceMenu, TitleBar
+from gui.text_export import TextExporter
 from utils.font_manager import DISPLAY_FAMILY, choose_font_size, get_display_font
 from utils.theme import apply_theme
 from gui.color_picker import ColorPickerDialog
@@ -214,7 +215,8 @@ class MainWindow(QMainWindow):
 
         # 面板
         self.config_panel = SerialConfigPanel()
-        self.receive_panel = ReceivePanel()
+        self._exporter = TextExporter(self)
+        self.receive_panel = ReceivePanel(exporter=self._exporter)
         self.send_panel = SendPanel()
         self.ext_cmd_panel = ExtCmdPanel()
         self.terminal_receive_panel: TerminalReceivePanel | None = None
@@ -315,7 +317,7 @@ class MainWindow(QMainWindow):
         panel = self.terminal_receive_panel
         if panel is not None:
             return panel
-        panel = TerminalReceivePanel()
+        panel = TerminalReceivePanel(exporter=self._exporter)
         panel.set_connected(self.worker.is_open())
         panel.hide()
         self.terminal_receive_panel = panel
@@ -325,6 +327,7 @@ class MainWindow(QMainWindow):
         panel.serial_mode_toggled.connect(self._on_serial_mode_toggled)
         panel.send_requested.connect(self._on_send)
         panel.cleared.connect(self.status_bar.reset_counters)
+        panel.auto_save_settings_requested.connect(self._on_auto_save_settings)
         return panel
 
     def _screen_available_geometry(self) -> QRect:
@@ -906,7 +909,7 @@ class MainWindow(QMainWindow):
         self._update_dialog.open_check()
 
     def update_blocked(self) -> bool:
-        return (self._closing or self.worker.is_open() or self.worker.is_busy()
+        return (self._closing or self._exporter.busy or self.worker.is_open() or self.worker.is_busy()
                 or self._lifecycle_timer.isActive() or bool(self._finishing_logs)
                 or self.send_panel.auto_chk.isChecked() or self._auto_reconnect_timer.isActive()
                 or self._reconfig_in_progress or self._pending_reconfigure is not None)
@@ -1015,6 +1018,8 @@ class MainWindow(QMainWindow):
 
         self.receive_panel.encoding_changed.connect(self._encoding_menu.set_current)
         self.receive_panel.cleared.connect(self.status_bar.reset_counters)
+        self.receive_panel.auto_save_settings_requested.connect(self._on_auto_save_settings)
+        self.receive_panel.timestamp_settings_requested.connect(self._on_ts_color_settings)
         self.receive_panel.ext_cmd_toggled.connect(self._on_ext_cmd_toggled)
         self.receive_panel.serial_mode_toggled.connect(self._on_serial_mode_toggled)
         self.ext_cmd_panel.send_requested.connect(self._on_send)
@@ -1292,7 +1297,7 @@ class MainWindow(QMainWindow):
             self.receive_panel.flush_pending()
             self._stop_auto_save_session()
         self._reap_logs()
-        return not self._finishing_logs
+        return not self._finishing_logs and not (self._closing and self._exporter.busy)
 
     def _finish_lifecycle_transition(self) -> None:
         if not self._connection_drained():
@@ -1388,7 +1393,8 @@ class MainWindow(QMainWindow):
             # 数据已经提交，等待异步关闭时不再接受新的编辑。
             self.centralWidget().setEnabled(False)
             self.config_panel.set_transition_active(True)
-            self.status_bar.set_connected(False, "正在等待串口线程结束…", "")
+            message = "正在等待文件保存完成…" if self._exporter.busy else "正在等待串口线程结束…"
+            self.status_bar.set_connected(False, message, "")
             self._lifecycle_timer.start()
             event.ignore()
             return

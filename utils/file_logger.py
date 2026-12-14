@@ -4,13 +4,13 @@ from __future__ import annotations
 from collections import deque
 from datetime import datetime
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from threading import Condition, Thread
 import time
 from typing import TextIO
 
-from PySide6.QtWidgets import QFileDialog, QMessageBox
 from config.app_config import get_runtime_root_dir
-from config.runtime import FILE_LOG_FLUSH_INTERVAL_S, FILE_LOG_MAX_PENDING_CHARS
+from config.runtime import FILE_LOG_FLUSH_INTERVAL_S, FILE_LOG_MAX_PENDING_CHARS, TEXT_EXPORT_CHUNK_CHARS
 
 
 class AsyncLogWriter:
@@ -125,41 +125,33 @@ def sanitize_filename_part(text: str) -> str:
     return s
 
 
-def open_auto_log_file(save_dir: str, port: str, note: str) -> tuple[Path, AsyncLogWriter]:
-    base = ensure_dir(save_dir)
+def log_filename(port: str, note: str) -> str:
+    """手动导出和自动日志沿用同一命名规则。"""
     port_part = sanitize_filename_part(port) or "COM"
     note_part = sanitize_filename_part(note)
     ts = datetime.now().strftime("%Y%m%d%H%M%S")
-    if note_part:
-        path = base / f"{port_part}_{note_part}_{ts}.txt"
-    else:
-        path = base / f"{port_part}_{ts}.txt"
+    return f"{port_part}_{note_part}_{ts}.txt" if note_part else f"{port_part}_{ts}.txt"
+
+
+def open_auto_log_file(save_dir: str, port: str, note: str) -> tuple[Path, AsyncLogWriter]:
+    path = ensure_dir(save_dir) / log_filename(port, note)
     fp = path.open("a", encoding="utf-8", newline="")
     return path, AsyncLogWriter(fp)
 
 
-def save_text(parent, text: str, port: str = "", note: str = "") -> Path | None:
-    """弹出文件对话框保存 text，成功返回路径，取消返回 None。
-
-    默认文件名与自动保存命名规则一致：
-    - 有备注：{port}_{note}_{timestamp}.txt
-    - 无备注：{port}_{timestamp}.txt
-    """
-    port_part = sanitize_filename_part(port) or "COM"
-    note_part = sanitize_filename_part(note)
-    ts = datetime.now().strftime("%Y%m%d%H%M%S")
-    if note_part:
-        default_name = f"{port_part}_{note_part}_{ts}.txt"
-    else:
-        default_name = f"{port_part}_{ts}.txt"
-    path, _ = QFileDialog.getSaveFileName(
-        parent, "保存接收数据", default_name, "Text Files (*.txt);;Log Files (*.log);;All Files (*)"
-    )
-    if not path:
-        return None
+def write_export(path: str, raw: str) -> None:
+    """分块还原 Qt 纯文本并写入，完整写入后才替换目标文件。"""
+    destination = Path(path).resolve()
+    target = NamedTemporaryFile("w", encoding="utf-8", dir=destination.parent, suffix=".tmp", delete=False)
+    temporary = Path(target.name)
     try:
-        Path(path).write_text(text, encoding="utf-8")
-        return Path(path)
-    except Exception as e:
-        QMessageBox.warning(parent, "保存失败", str(e))
-        return None
+        with target:
+            for start in range(0, len(raw), TEXT_EXPORT_CHUNK_CHARS):
+                # 复原 toPlainText 的段落、换行和空格，文本模式沿用原来的系统换行规则。
+                part = raw[start:start + TEXT_EXPORT_CHUNK_CHARS]
+                part = part.replace("\u2029", "\n").replace("\u2028", "\n").replace("\xa0", " ")
+                target.write(part.replace("\ufdd0", "\n").replace("\ufdd1", "\n"))
+        temporary.replace(destination)
+    except Exception:
+        temporary.unlink(missing_ok=True)
+        raise

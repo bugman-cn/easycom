@@ -58,7 +58,7 @@ from PySide6.QtWidgets import (
 
 from core.data_converter import bytes_to_ascii, bytes_to_hex, format_timestamp, format_timestamp_ms
 from core.ansi_parser import parse_ansi_segments
-from utils.file_logger import save_text
+from gui.text_export import TextExporter
 from utils.diagnostics import event as diagnostic_event
 from config.app_config import config, search_history
 from gui.color_picker import ColorPickerDialog
@@ -83,6 +83,8 @@ _Line = tuple[str, bytes, bool, bool, bool]  # 时间戳、原始行、回显、
 class ReceivePanel(QWidget):
     encoding_changed = Signal(str)
     cleared = Signal()
+    auto_save_settings_requested = Signal()
+    timestamp_settings_requested = Signal()
     ext_cmd_toggled = Signal(bool)
     serial_mode_toggled = Signal(bool)
 
@@ -96,8 +98,9 @@ class ReceivePanel(QWidget):
     VIEW_WRAP_RADIUS = RECEIVE_WRAP_RADIUS
     MAX_HISTORY_LINES = RX_DISPLAY_MAX_LINES
 
-    def __init__(self, parent=None) -> None:
+    def __init__(self, parent=None, *, exporter: TextExporter | None = None) -> None:
         super().__init__(parent)
+        self._exporter = exporter or TextExporter(self)
         self._suppress_scroll_signal = False  # ponytail: 程序化滚动时抑制 _on_user_scroll 误判
         self._zoom_wheel_delta = 0
         self._line_click_timer = QElapsedTimer()
@@ -320,9 +323,11 @@ class ReceivePanel(QWidget):
         ctrl_col.setSpacing(6)
 
         self.ts_chk = EmojiButton(EMOJI_BUTTON_TEXTS["timestamp"], checkable=True, icon_size=SIDEBAR_ICON_SIZE)
-        self.ts_chk.setToolTip("时间戳: 禁用")
+        self.ts_chk.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.ts_chk.customContextMenuRequested.connect(lambda _: self.timestamp_settings_requested.emit())
+        self._update_timestamp_tooltip(self.ts_chk.isChecked())
         self.ts_chk.toggled.connect(lambda v: setattr(config, "ts_enabled", v))
-        self.ts_chk.toggled.connect(lambda v: self.ts_chk.setToolTip("时间戳: 启用" if v else "时间戳: 禁用"))
+        self.ts_chk.toggled.connect(self._update_timestamp_tooltip)
 
         self.hex_chk = EmojiButton(EMOJI_BUTTON_TEXTS["hex_mode"], checkable=True, icon_size=SIDEBAR_ICON_SIZE)
         self.hex_chk.setToolTip("HEX显示: 禁用")
@@ -348,8 +353,14 @@ class ReceivePanel(QWidget):
         clear_btn.setToolTip("清空接收区全部数据并复位计数")
         clear_btn.clicked.connect(self._on_clear)
         save_btn = EmojiButton(EMOJI_BUTTON_TEXTS["save"], icon_size=SIDEBAR_ICON_SIZE)
-        save_btn.setToolTip("保存接收区数据到文件")
-        save_btn.clicked.connect(self._on_save)
+        save_btn.setToolTip("保存接收区数据到文件 (Ctrl+S)，右键设置自动保存日志")
+        save_btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        save_btn.customContextMenuRequested.connect(lambda _: self.auto_save_settings_requested.emit())
+        self._exporter.bind(save_btn, self.view)
+        self._save_shortcut = QShortcut(QKeySequence.StandardKey.Save, self.view)
+        self._save_shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
+        self._save_shortcut.setAutoRepeat(False)
+        self._save_shortcut.activated.connect(save_btn.click)
 
         self.mode_chk = EmojiButton(EMOJI_BUTTON_TEXTS["terminal_mode"], checkable=True, icon_size=SIDEBAR_ICON_SIZE)
         self.mode_chk.setChecked(config.serial_mode == "terminal")
@@ -421,6 +432,9 @@ class ReceivePanel(QWidget):
         QTimer.singleShot(0, self._reposition_sel_label)
 
     # ---------- 显示控制 ----------
+    def _update_timestamp_tooltip(self, enabled: bool) -> None:
+        self.ts_chk.setToolTip(f"时间戳: {'启用' if enabled else '禁用'}，右键配置时间戳")
+
     def _on_auto_scroll_toggled(self, checked: bool) -> None:
         if checked:
             self._scroll_to_end()
@@ -457,15 +471,6 @@ class ReceivePanel(QWidget):
         self.view.clear()
         self.cleared.emit()
         diagnostic_event(logging.INFO, "清空接收区完成 mode=normal")
-
-    def _on_save(self) -> None:
-        win = self.window()
-        port = ""
-        note = ""
-        if hasattr(win, 'config_panel'):
-            port = win.config_panel.port_combo.currentText().strip()
-            note = win.config_panel.note_edit.text().strip()
-        save_text(self, self.view.toPlainText(), port, note)
 
     # ---------- 自动保存 ----------
     def start_auto_save(self, file_path: str, fp) -> None:

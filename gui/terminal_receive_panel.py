@@ -59,7 +59,7 @@ from gui.document_search import DocumentSearch, SearchHistoryNavigation
 from gui.line_number_gutter import LineNumberGutter
 from gui.rounded_scroll_bar import RoundedScrollBar, configure_combo_popup
 from gui.selection_counter import SelectionCounter
-from utils.file_logger import save_text
+from gui.text_export import TextExporter
 from utils.font_manager import (
     get_default_font,
     get_display_font_families,
@@ -92,9 +92,11 @@ class TerminalReceivePanel(QWidget):
 
     send_requested = Signal(bytes)
     cleared = Signal()
+    auto_save_settings_requested = Signal()
 
-    def __init__(self, parent=None) -> None:
+    def __init__(self, parent=None, *, exporter: TextExporter | None = None) -> None:
         super().__init__(parent)
+        self._exporter = exporter or TextExporter(self)
         # SGR 状态
         self._sgr_fg: str | None = None
         self._sgr_bg: str | None = None
@@ -235,8 +237,10 @@ class TerminalReceivePanel(QWidget):
         clear_btn.clicked.connect(self._on_clear)
 
         save_btn = EmojiButton(EMOJI_BUTTON_TEXTS["save"], icon_size=SIDEBAR_ICON_SIZE)
-        save_btn.setToolTip("保存终端数据到文件")
-        save_btn.clicked.connect(self._on_save)
+        save_btn.setToolTip("保存终端数据到文件，右键设置自动保存日志")
+        save_btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        save_btn.customContextMenuRequested.connect(lambda _: self.auto_save_settings_requested.emit())
+        self._exporter.bind(save_btn, self._edit)
 
         self._mode_chk = EmojiButton(EMOJI_BUTTON_TEXTS["terminal_mode"], checkable=True, icon_size=SIDEBAR_ICON_SIZE)
         self._mode_chk.setChecked(config.serial_mode == "terminal")
@@ -290,14 +294,6 @@ class TerminalReceivePanel(QWidget):
     def _on_clear(self) -> None:
         self.reset()
         self.cleared.emit()
-
-    def _on_save(self) -> None:
-        win = self.window()
-        port = note = ""
-        if hasattr(win, 'config_panel'):
-            port = win.config_panel.port_combo.currentText().strip()
-            note = win.config_panel.note_edit.text().strip()
-        save_text(self, self._edit.toPlainText(), port, note)
 
     # ——— 检索栏 ———
 
