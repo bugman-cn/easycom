@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from gui.editor_focus import EditorFocusFilter
 from gui.hover_popup import HoverPopup
 from config.layout import (
     DIALOG_CLOSE_BUTTON_SIZE,
@@ -94,6 +95,7 @@ class ThemedDialog(QDialog):
 
         # 标题栏
         self._title_bar = QWidget()
+        self._editor_focus = EditorFocusFilter(self, self._title_bar)
         self._title_bar.setFixedHeight(TITLE_BAR_HEIGHT)
         self._title_bar.setAutoFillBackground(True)
         self._title_bar.setObjectName("themedDialogTitleBar")

@@ -51,7 +51,8 @@ from config.runtime import FEEDBACK_RECOVERY_DELAY_MS
 from config.theme import FIXED_COLORS, THEME_COLORS
 from config.ui import EMOJI_BUTTON_TEXTS, SEND_HISTORY_MENU_FONT_SIZE_PT
 from core.data_converter import append_crlf, bytes_to_hex, hex_string_to_bytes
-from gui.emoji_button import EmojiButton, get_emoji_icon_path
+from gui.document_search import next_history_index
+from gui.emoji_button import DoubleClickEmojiButton, EmojiButton, get_emoji_icon_path
 from gui.line_number_gutter import LineNumberGutter
 from gui.receive_panel import ReceivePanel
 from gui.rounded_scroll_bar import RoundedScrollBar
@@ -76,8 +77,8 @@ class SendPanel(QWidget):
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._on_auto_send)
         self._history_items: list[dict] = []       # 历史条目标
-        self._history_index: int = -1              # 当前导航索引，-1=未导航
-        self._history_draft: str = ""              # 导航前保存的草稿文本
+        self._history_index: int | None = -1
+        self._history_draft: dict = {}
         self._history_menu: QMenu | None = None
         self._history_menu_items: list[dict] = []
         self._history_menu_theme: str | None = None
@@ -122,9 +123,9 @@ class SendPanel(QWidget):
         self._history_btn.raise_()
 
         # 清除历史按钮，叠加在发送输入框右下角，▼ 左侧
-        self._clear_history_btn = EmojiButton(EMOJI_BUTTON_TEXTS["clear"], size=SEND_HISTORY_BUTTON_SIZE, parent=self._input_wrap)
-        self._clear_history_btn.setToolTip("清除发送历史")
-        self._clear_history_btn.clicked.connect(self._on_clear_history)
+        self._clear_history_btn = DoubleClickEmojiButton(EMOJI_BUTTON_TEXTS["clear"], size=SEND_HISTORY_BUTTON_SIZE, parent=self._input_wrap)
+        self._clear_history_btn.setToolTip("双击清空发送历史")
+        self._clear_history_btn.doubleClicked.connect(self._on_clear_history)
         self._clear_history_btn.raise_()
 
         # 总发送字节数浮层：固定显示在右下角清空历史按钮左侧
@@ -173,6 +174,7 @@ class SendPanel(QWidget):
 
         self.crlf_chk = EmojiButton(EMOJI_BUTTON_TEXTS["crlf_mode"], checkable=True, icon_size=SIDEBAR_ICON_SIZE)
         self.crlf_chk.toggled.connect(lambda v: setattr(config, "send_crlf", v))
+        self.crlf_chk.toggled.connect(self._reset_history_navigation)
         self.crlf_chk.toggled.connect(lambda _v: self._update_tx_byte_count())
         self.crlf_chk.toggled.connect(lambda _v: self._update_crlf_ghost())
         self.crlf_chk.toggled.connect(lambda _v: self._update_crlf_tooltip())
@@ -299,8 +301,7 @@ class SendPanel(QWidget):
         if data:
             self.send_requested.emit(data, hex_on)
             tx_history.add(text, hex_on, crlf_on)
-            self._history_index = -1
-            self._history_draft = ""
+            self._reset_history_navigation()
 
     def _flash_empty_input(self) -> None:
         self._input_wrap.setStyleSheet(
@@ -379,6 +380,7 @@ class SendPanel(QWidget):
             self._update_crlf_ghost()
             return
 
+        self._reset_history_navigation()
         text = self.input.toPlainText()
         if checked:
             if text:
@@ -398,6 +400,7 @@ class SendPanel(QWidget):
         self._send_cache = None
         if self._syncing_input_text:
             return
+        self._reset_history_navigation()
         if self.hex_chk.isChecked():
             raw = self.input.toPlainText()
             old_pos = self.input.textCursor().position()
@@ -477,12 +480,27 @@ class SendPanel(QWidget):
         QTimer.singleShot(0, self._position_overlay_btns)
 
     # ---------- 发送历史 ----------
+    def _reset_history_navigation(self) -> None:
+        if not self._suppress_hex_transform:
+            self._history_index = -1
+            self._history_draft = {}
+
+    def _current_history_entry(self) -> dict:
+        return {
+            "text": self.input.toPlainText(),
+            "hex": self.hex_chk.isChecked(),
+            "crlf": self.crlf_chk.isChecked(),
+        }
+
     def refresh_tx_history(self) -> None:
         """刷新候选和已展开的菜单，不改动本窗口的编辑内容或发送选项。"""
         index = self._history_index
-        previous = self._history_items[index] if 0 <= index < len(self._history_items) else None
-        self._history_items = tx_history.items
-        self._history_index = self._history_items.index(previous) if previous in self._history_items else -1
+        items = tx_history.items
+        if index != -1:
+            # 被删除的历史项可能在另一窗口重新出现，按当前文本和发送选项恢复位置。
+            previous = self._current_history_entry() if index is None else self._history_items[index]
+            self._history_index = items.index(previous) if previous in items else None
+        self._history_items = items
         if self._history_menu is not None and self._history_menu.isVisible():
             self._refresh_open_history_menu()
 
@@ -605,7 +623,7 @@ class SendPanel(QWidget):
     def _cycle_send_history(self, up: bool) -> bool:
         """↑↓ 切历史：多行光标移动优先，单行/边界切历史。
         ↑ → 向旧遍历(direction=+1)，↓ → 向新回退(direction=-1)。"""
-        if not self._history_items:
+        if not self._history_items and self._history_index == -1:
             return False
         block_count = self.input.document().blockCount()
         cursor = self.input.textCursor()
@@ -626,62 +644,31 @@ class SendPanel(QWidget):
     def _navigate_history(self, direction: int) -> None:
         """direction: +1=向旧(↑), -1=向新(↓)。"""
         items = self._history_items
-        if not items:
-            return
-
-        # 首次进入导航，保存当前草稿
         if self._history_index == -1:
-            self._history_draft = self.input.toPlainText()
-            # ponytail: 初始态 ↑(向旧) 跳到最近(0)，↓(向新) 停在 -1
-            if direction == 1:
-                new_idx = 0
-            else:
-                new_idx = -1
-        else:
-            new_idx = self._history_index + direction
-
-        if new_idx < -1:
-            new_idx = -1
-        if new_idx >= len(items):
-            new_idx = len(items) - 1
+            self._history_draft = self._current_history_entry()
+        new_idx = next_history_index(items, self._history_index, direction, self._history_draft)
         if new_idx == self._history_index:
             return
         self._history_index = new_idx
-
-        if new_idx == -1:
-            # 恢复草稿
-            self._suppress_hex_transform = True
-            self.input.setPlainText(self._history_draft)
-            self.hex_chk.setChecked(False)
-            self.crlf_chk.setChecked(False)
-            self._suppress_hex_transform = False
-            cursor = self.input.textCursor()
-            cursor.movePosition(cursor.MoveOperation.End)
-            self.input.setTextCursor(cursor)
-            self._update_tx_byte_count()
-            self._update_selection_count()
-            return
-
-        entry = items[new_idx]
-        self._apply_history_entry(entry)
+        self._apply_history_entry(self._history_draft if new_idx == -1 else items[new_idx])
 
     def _apply_history_entry(self, entry: dict) -> None:
         """将历史条目应用到输入框和 HEX/CRLF 按钮。"""
         self._suppress_hex_transform = True
-        self.input.setPlainText(entry.get("text", ""))
-        self.hex_chk.setChecked(entry.get("hex", False))
-        self.crlf_chk.setChecked(entry.get("crlf", False))
-        self._suppress_hex_transform = False
-        cursor = self.input.textCursor()
-        cursor.movePosition(cursor.MoveOperation.End)
-        self.input.setTextCursor(cursor)
+        try:
+            # 文本已经按记录的模式保存，不能再按上一条的 HEX 选项过滤。
+            self._replace_input_text(entry.get("text", ""))
+            self.hex_chk.setChecked(entry.get("hex", False))
+            self.crlf_chk.setChecked(entry.get("crlf", False))
+        finally:
+            self._suppress_hex_transform = False
         self._update_tx_byte_count()
         self._update_selection_count()
+        self._update_crlf_ghost()
 
     def _on_menu_history_selected(self, entry: dict) -> None:
         """▼ 菜单选中条目：应用并重置导航状态。"""
-        self._history_index = -1
-        self._history_draft = ""
+        self._reset_history_navigation()
         self._apply_history_entry(entry)
 
     def _on_clear_history(self) -> None:
@@ -689,8 +676,7 @@ class SendPanel(QWidget):
         tx_history.clear()
         self._invalidate_history_menu()
         self.input.clear()
-        self._history_index = -1
-        self._history_draft = ""
+        self._reset_history_navigation()
         self._update_tx_byte_count()
         self._update_selection_count()
 
@@ -837,9 +823,7 @@ class SendPanel(QWidget):
         self._history_menu_items = list(items)
 
     def _remove_history_entry(self, entry: dict) -> None:
-        if tx_history.remove(entry):
-            self._history_index = -1
-            self._history_draft = ""
+        tx_history.remove(entry)
 
     def _refresh_open_history_menu(self) -> None:
         self._show_history_menu(show=False)

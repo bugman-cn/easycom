@@ -58,7 +58,9 @@ class LineNumberGutter(QWidget):
                 QEvent.Type.PaletteChange,
             ):
                 self.sync_metrics()
-            elif event.type() in (QEvent.Type.UpdateRequest, QEvent.Type.Paint):
+            elif event.type() in (
+                QEvent.Type.FocusIn, QEvent.Type.FocusOut, QEvent.Type.UpdateRequest, QEvent.Type.Paint,
+            ):
                 self.update()
         return super().eventFilter(watched, event)
 

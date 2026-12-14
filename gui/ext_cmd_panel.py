@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPushButton,
     QScrollArea,
     QTextEdit,
@@ -30,7 +31,7 @@ from PySide6.QtWidgets import (
 )
 
 from config.app_config import config, get_config_dir, tx_history
-from config.command_store import CommandStore
+from config.command_store import CommandProfilesFullError, CommandRowsFullError, CommandStore
 from config.layout import (
     EXT_CMD_DRAG_LINE_HEIGHT,
     EXT_CMD_OUTER_LEFT_MARGIN,
@@ -42,7 +43,8 @@ from config.runtime import EMOJI_POPUP_DELAY_MS, EXT_CMD_MAX_CONFIGS, EXT_CMD_MA
 from config.theme import THEME_COLORS
 from config.ui import EMOJI_BUTTON_TEXTS, EXT_CMD_FONT_SIZE_PT
 from core.data_converter import append_crlf, bytes_to_hex
-from gui.emoji_button import EmojiButton
+from gui.editor_focus import clear_editor_focus
+from gui.emoji_button import DoubleClickEmojiButton, EmojiButton
 from gui.rounded_scroll_bar import RoundedScrollBar, configure_combo_popup
 from utils import diagnostics
 from utils.font_manager import apply_display_fallbacks, get_display_font, get_display_font_css_stack
@@ -120,6 +122,12 @@ class _CommandPreview(QTextEdit):
         self.raise_()
         # 使用实际排版高度，包含中英文、连续 HEX 和 emoji 的自动换行。
         height = ceil(self.document().size().height()) + self.height() - self.viewport().height()
+        # 超长注释可能占满视口，必要时从命令输入框上沿起算可用空间。
+        if height > max(above, below):
+            above += editor.y()
+        if max(above, below) <= 0:
+            self.hide()
+            return
         height = min(height, max(above, below))
         y = above - height if above >= below else panel.height() - below
         self.setGeometry(pos.x(), y, row.width(), height)
@@ -172,6 +180,8 @@ class _CommandNote(QTextEdit):
         line.addWidget(self.number, alignment=Qt.AlignmentFlag.AlignTop)
         line.addWidget(self, stretch=1)
         layout.insertLayout(0, line)
+        self._finish_timer = QTimer(self, singleShot=True)
+        self._finish_timer.timeout.connect(self._finish_after_click)
         self.finish()
 
     def _fit_height(self, size) -> None:
@@ -186,6 +196,7 @@ class _CommandNote(QTextEdit):
         self.setVisible(visible)
 
     def edit(self) -> None:
+        self._finish_timer.stop()
         self.setReadOnly(False)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, False)
@@ -194,6 +205,7 @@ class _CommandNote(QTextEdit):
         self.moveCursor(QTextCursor.MoveOperation.End)
 
     def finish(self) -> None:
+        self._finish_timer.stop()
         self.setReadOnly(True)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
@@ -212,7 +224,21 @@ class _CommandNote(QTextEdit):
 
     def focusOutEvent(self, event) -> None:
         super().focusOutEvent(event)
-        if event.reason() != Qt.FocusReason.PopupFocusReason:
+        if event.reason() == Qt.FocusReason.PopupFocusReason:
+            return
+        button = QApplication.focusWidget()
+        if (event.reason() == Qt.FocusReason.MouseFocusReason and isinstance(button, EmojiButton)
+                and self.parentWidget().parentWidget().isAncestorOf(button)):
+            # 按下时收起空注释会让按钮移出鼠标。删除按钮还需为第二次点击保留位置。
+            delay = QApplication.doubleClickInterval() if isinstance(button, DoubleClickEmojiButton) else 0
+            self._finish_timer.start(delay)
+        else:
+            self.finish()
+
+    def _finish_after_click(self) -> None:
+        if QApplication.mouseButtons() & Qt.MouseButton.LeftButton:
+            self._finish_timer.start(25)
+        else:
             self.finish()
 
 
@@ -264,6 +290,7 @@ class ExtCmdPanel(QWidget):
         super().__init__(parent)
         self._store = CommandStore(get_config_dir() / "cmd")
         self._snapshot: list[dict] = []
+        self._full_snapshot: list[dict] | None = None
         self._sync_pending = False
         self._loaded = False
         self._loading = False
@@ -294,7 +321,12 @@ class ExtCmdPanel(QWidget):
     def ensure_loaded(self) -> None:
         if self._loaded or self._loading:
             return
-        self._update_index()
+        if self._update_index():
+            self._cfg_combo.lineEdit().setPlaceholderText("")
+        else:
+            self._set_loading_ui(True)
+            self._cfg_combo.lineEdit().setPlaceholderText("配置读取失败，将自动重试")
+            self._load_timer.start(1000)
 
     def _set_loading_ui(self, loading: bool) -> None:
         """加载期间锁定配置操作，避免半成品状态被用户修改。"""
@@ -337,9 +369,8 @@ class ExtCmdPanel(QWidget):
         self._cfg_add_btn.clicked.connect(self._add_config)
         cfg_row.addWidget(self._cfg_add_btn)
 
-        self._cfg_del_btn = EmojiButton(EMOJI_BUTTON_TEXTS["cfg_del"], size=28)
-        self._cfg_del_btn.setToolTip("删除当前配置文件")
-        self._cfg_del_btn.clicked.connect(self._del_config)
+        self._cfg_del_btn = DoubleClickEmojiButton(EMOJI_BUTTON_TEXTS["cfg_del"], size=28)
+        self._cfg_del_btn.doubleClicked.connect(self._del_config)
         cfg_row.addWidget(self._cfg_del_btn)
         v.addLayout(cfg_row)
 
@@ -388,6 +419,14 @@ class ExtCmdPanel(QWidget):
             cid = self._current_id if "rename" in changes else index["current"]
             self._apply_index(index, cid)
             return True
+        except CommandProfilesFullError:
+            # 保留自己的选择，不能切到另一窗口刚创建的配置。
+            self.sync_from_disk()
+            QMessageBox.warning(
+                self, "未新建扩展命令配置",
+                f"其他窗口已新增配置，当前已达到 {self.MAX_CONFIGS} 份上限。",
+            )
+            return False
         except (OSError, ValueError):
             diagnostics.event(logging.WARNING, "扩展命令索引保存失败", key="cmd.index", exc_info=True)
             if "rename" not in changes:
@@ -426,29 +465,45 @@ class ExtCmdPanel(QWidget):
             self._refresh_combo(keep_draft=not switched)
         if switched:
             self._save_timer.stop()
+            self._full_snapshot = None
             self._begin_async_config_load(items)
         elif not self._save_timer.isActive() and self._loaded:
             # 未提交的本地输入在保存时与磁盘数据合并，不在此处覆盖。
             items = self._store.read_rows(self._current_id)
-            if items != self._snapshot:
+            if self._full_snapshot is not None:
+                # 仅在磁盘内容有变化时重试，避免锁文件通知引发循环保存。
+                if items != self._full_snapshot:
+                    self._schedule_save()
+            elif items != self._snapshot:
                 self._apply_rows(items)
 
     def _refresh_combo(self, keep_draft: bool = False) -> None:
         edit = self._cfg_combo.lineEdit()
         draft = edit.text() if keep_draft and edit.isModified() else None
         cursor = edit.cursorPosition()
-        self._cfg_combo.blockSignals(True)
-        self._cfg_combo.clear()
-        for c in self._configs:
-            label = c["note"] if c["note"] else f"配置文件{c['id']}"
-            self._cfg_combo.addItem(label)
-        if 0 <= self._current_idx < len(self._configs):
-            self._cfg_combo.setCurrentIndex(self._current_idx)
-        if draft is not None:
-            edit.setText(draft)
-            edit.setModified(True)
-            edit.setCursorPosition(cursor)
-        self._cfg_combo.blockSignals(False)
+        combo = self._cfg_combo
+        # 按配置 ID 增删候选，避免 clear() 清空正在编辑的名称及其撤销栈。
+        with QSignalBlocker(combo):
+            ids = {c["id"] for c in self._configs}
+            for i in reversed(range(combo.count())):
+                if combo.itemData(i) not in ids:
+                    combo.removeItem(i)
+            for i, item in enumerate(self._configs):
+                label = item["note"] or f"配置文件{item['id']}"
+                if combo.itemData(i) != item["id"]:
+                    combo.insertItem(i, label, item["id"])
+                elif combo.itemText(i) != label:
+                    if draft is not None and i == combo.currentIndex():
+                        with QSignalBlocker(combo.model()):
+                            combo.setItemText(i, label)
+                    else:
+                        combo.setItemText(i, label)
+            if combo.currentIndex() != self._current_idx:
+                combo.setCurrentIndex(self._current_idx)
+            if draft is not None and edit.text() != draft:
+                edit.setText(draft)
+                edit.setModified(True)
+                edit.setCursorPosition(cursor)
         self._update_cfg_buttons()
 
     def _on_combo_changed(self, index: int) -> None:
@@ -460,22 +515,24 @@ class ExtCmdPanel(QWidget):
                 self._refresh_combo()
 
     def _on_combo_edit_finished(self) -> bool:
-        edit = self._cfg_combo.lineEdit()
-        if self._configs and not self._loading and edit.isModified():
+        if not self._configs or self._loading:
+            return True
+        combo = self._cfg_combo
+        edit = combo.lineEdit()
+        if edit.isModified():
             edit.setModified(False)
             if not self._update_index(rename=(self._current_id, edit.text().strip())):
                 edit.setModified(True)
                 return False
+        # 若撤销了全部本地输入，结束编辑时恢复其他窗口刚修改的名称。
+        if combo.currentIndex() == self._current_idx and edit.text() != combo.itemText(self._current_idx):
+            combo.setEditText(combo.itemText(self._current_idx))
         return True
 
     def _update_cfg_buttons(self) -> None:
         self._cfg_add_btn.setEnabled(len(self._configs) < self.MAX_CONFIGS)
-        if len(self._configs) <= 1:
-            self._cfg_del_btn.setEnabled(True)
-            self._cfg_del_btn.setToolTip("重置当前配置文件")
-        else:
-            self._cfg_del_btn.setEnabled(True)
-            self._cfg_del_btn.setToolTip("删除当前配置文件")
+        self._cfg_del_btn.setEnabled(True)
+        self._cfg_del_btn.setToolTip("双击重置当前配置文件" if len(self._configs) <= 1 else "双击删除当前配置文件")
 
     # ---------- 配置增删 ----------
     def _add_config(self) -> None:
@@ -526,6 +583,7 @@ class ExtCmdPanel(QWidget):
 
     def _load_next_row(self) -> None:
         if not self._loading:
+            self.ensure_loaded()
             return
 
         if self._pending_item_index >= len(self._pending_items):
@@ -564,7 +622,7 @@ class ExtCmdPanel(QWidget):
         """在切换配置或关闭窗口前提交防抖期间的编辑。"""
         if not self._on_combo_edit_finished():
             return False
-        if self._save_timer.isActive():
+        if self._save_timer.isActive() or self._full_snapshot is not None:
             self._save_timer.stop()
             return self._do_save_config()
         return True
@@ -580,10 +638,21 @@ class ExtCmdPanel(QWidget):
         ]
         try:
             items = self._store.save_rows(self._current_id, self._snapshot, edited)
+        except CommandRowsFullError as exc:
+            first_conflict = self._full_snapshot is None
+            self._full_snapshot = exc.latest
+            if first_conflict:
+                QMessageBox.warning(
+                    self, "扩展命令未保存",
+                    f"其他窗口也新增了命令，合并后超过 {self.MAX_ROWS} 行。\n"
+                    "已保留当前窗口的编辑。请在任一窗口删除多余命令，腾出空间后将自动重试。",
+                )
+            return False
         except (OSError, ValueError):
             diagnostics.event(logging.WARNING, "扩展命令保存失败", key="cmd.save", exc_info=True)
             self._save_timer.start(500)
             return False
+        self._full_snapshot = None
         if items is None:
             self.sync_from_disk()
         elif items == edited:
@@ -724,29 +793,31 @@ class ExtCmdPanel(QWidget):
         if not row["syncing"]:
             self._schedule_save()
 
-    def _set_row_data(self, row: dict, item: dict) -> None:
+    def _set_row_data(self, row: dict, item: dict, *, reused: bool = False) -> None:
         row["syncing"] = True
         row["id"] = item["id"]
-        if row["input"].text() != item["text"]:
+        # 复用其他命令的控件时，即使内容相同也要清除旧撤销栈和选区。
+        if reused or row["input"].text() != item["text"]:
             row["input"].setText(item["text"])
         row["hex_btn"].setChecked(item["hex"])
         row["crlf_btn"].setChecked(item["crlf"])
         text = item.get("note", "").strip()
         if text or row["note"] is not None:
             note = self._ensure_note(row)
-            if note.text() != text:
+            if reused or note.text() != text:
                 note.setPlainText(text)
         row["syncing"] = False
 
     def _add_row_widget(self, item: dict | None = None) -> None:
         if item is None:
             item = {"id": uuid4().hex, "text": "", "hex": False, "crlf": True}
-        if self._row_pool:
+        reused = bool(self._row_pool)
+        if reused:
             row_data = self._row_pool.pop()
             row_data["drag_overlay"].hide()
         else:
             row_data = self._create_row_widget(item["text"], item["hex"], item["crlf"])
-        self._set_row_data(row_data, item)
+        self._set_row_data(row_data, item, reused=reused)
         if self._display_font is not None:
             row_data["input"].setFont(self._cfg_combo.font())
 
@@ -797,9 +868,9 @@ class ExtCmdPanel(QWidget):
         crlf_btn.setChecked(crlf_checked)
         row_layout.addWidget(crlf_btn)
 
-        del_btn = EmojiButton(EMOJI_BUTTON_TEXTS["row_delete"], size=32)
-        del_btn.setToolTip("删除命令行")
-        del_btn.clicked.connect(lambda: self.remove_row(row_widget))
+        del_btn = DoubleClickEmojiButton(EMOJI_BUTTON_TEXTS["row_delete"], size=32)
+        del_btn.setToolTip("双击删除命令行")
+        del_btn.doubleClicked.connect(lambda: self.remove_row(row_widget))
         row_layout.addWidget(del_btn)
 
         row_data = {
@@ -955,6 +1026,8 @@ class ExtCmdPanel(QWidget):
 
     # ---------- 发送 ----------
     def _on_send_row(self, row: dict) -> None:
+        # 数字按钮在按下时保留焦点，确认左键点击后再结束编辑，避免提前改变行位置。
+        clear_editor_focus(self.window())
         if row in self._rows:
             self._on_send(self._rows.index(row))
 

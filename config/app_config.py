@@ -406,9 +406,18 @@ class SearchHistory(_History):
     def load_into(self, target: list[str]) -> None:
         target[:] = self._data
 
-    def add(self, text: str) -> None:
-        if text.strip():
-            self._save(lambda latest: self._clean([text, *latest]))
+    def add(self, text: str, *, require_existing: bool = False) -> None:
+        text = text.strip()
+        if not text:
+            return
+
+        def update(latest: list[str]) -> list[str]:
+            # 自动保存与清空操作可能先于目录通知发生，在锁内确认旧词仍然存在。
+            if require_existing and text not in latest:
+                return latest
+            return self._clean([text, *latest])
+
+        self._save(update)
 
     def clear(self) -> None:
         self._save(lambda _: [])

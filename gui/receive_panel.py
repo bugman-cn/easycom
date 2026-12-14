@@ -65,8 +65,8 @@ from utils.file_logger import save_text
 from utils.diagnostics import event as diagnostic_event
 from config.app_config import config, search_history
 from gui.color_picker import ColorPickerDialog
-from gui.emoji_button import EmojiButton
-from gui.document_search import DocumentSearch, sync_search_history
+from gui.emoji_button import DoubleClickEmojiButton, EmojiButton
+from gui.document_search import DocumentSearch, next_history_index, sync_search_history
 from gui.keyword_highlighter import KeywordHighlighter, RX_TEXT_KIND, RX_PLAIN, RX_ANSI, RX_TIMESTAMP
 from gui.line_number_gutter import LineNumberGutter
 from gui.rounded_scroll_bar import RoundedScrollBar, configure_combo_popup
@@ -136,10 +136,11 @@ class ReceivePanel(QWidget):
         self._search_opacity = config.search_opacity
         self._search_color = config.search_color_dark if config.theme == "dark" else config.search_color_light
         self._search_history: list[str] = []
-        self._history_nav_index = -1
+        self._history_nav_index: int | None = -1
         self._history_draft = ""
         self._syncing_search_text = False
         self._history_dirty = False
+        self._history_was_saved = False
         self._history_save_timer = QTimer(self)
         self._history_save_timer.setSingleShot(True)
         self._history_save_timer.setInterval(HISTORY_SAVE_DEBOUNCE_MS)
@@ -286,9 +287,9 @@ class ReceivePanel(QWidget):
         self._search_next_btn.clicked.connect(self._on_search_next_match)
         search_row.addWidget(self._search_next_btn, alignment=Qt.AlignmentFlag.AlignVCenter)
 
-        clear_hist_btn = EmojiButton(EMOJI_BUTTON_TEXTS["clear"], size=search_h)
-        clear_hist_btn.setToolTip("清除检索历史")
-        clear_hist_btn.clicked.connect(self._clear_search_history)
+        clear_hist_btn = DoubleClickEmojiButton(EMOJI_BUTTON_TEXTS["clear"], size=search_h)
+        clear_hist_btn.setToolTip("双击清空检索历史")
+        clear_hist_btn.doubleClicked.connect(self._clear_search_history)
         search_row.addWidget(clear_hist_btn, alignment=Qt.AlignmentFlag.AlignVCenter)
 
         self.case_chk = EmojiButton(EMOJI_BUTTON_TEXTS["search_case"], checkable=True, size=search_h)
@@ -680,6 +681,7 @@ class ReceivePanel(QWidget):
         if not self._syncing_search_text:
             self._history_nav_index = -1
             self._history_draft = text.strip()
+            self._history_was_saved = self._history_draft in self._search_history
             self._history_dirty = True
             self._history_save_timer.start()
         if hasattr(self, "_search"):
@@ -689,6 +691,10 @@ class ReceivePanel(QWidget):
 
     def refresh_search_history(self) -> None:
         search_history.load_into(self._search_history)
+        if not self._search_history:
+            # 其他窗口刚清空历史时保留本地输入，继续编辑或显式提交后才重新记录。
+            self._history_dirty = False
+            self._history_save_timer.stop()
         self._history_nav_index = sync_search_history(
             self._search_combo, self._search_history, self._history_nav_index
         )
@@ -710,7 +716,7 @@ class ReceivePanel(QWidget):
         self._history_dirty = False
         self._history_save_timer.stop()
         if self._history_draft:
-            search_history.add(self._history_draft)
+            search_history.add(self._history_draft, require_existing=self._history_was_saved)
 
     def _commit_search_history(self) -> None:
         text = self._search_input.text().strip()
@@ -734,43 +740,19 @@ class ReceivePanel(QWidget):
 
     def _cycle_search_history(self, up: bool) -> None:
         """↑↓ 切换检索历史：direction=+1 向旧(↑)，direction=-1 向新(↓)。"""
-        if not self._search_history:
-            return
         direction = 1 if up else -1
         self._navigate_search_history(direction)
 
     def _navigate_search_history(self, direction: int) -> None:
         """direction: +1=向旧(↑), -1=向新(↓)，纯索引状态机。"""
         items = self._search_history
-        if not items:
-            return
-
-        # 首次进入导航，保存当前草稿
         if self._history_nav_index == -1:
             self._history_draft = self._search_input.text()
-            # ↑(向旧) 跳到最近(0)，↓(向新) 停在 -1
-            if direction == 1:
-                new_idx = 0
-            else:
-                new_idx = -1
-        else:
-            new_idx = self._history_nav_index + direction
-
-        # 边界钳位
-        if new_idx < -1:
-            new_idx = -1
-        if new_idx >= len(items):
-            new_idx = len(items) - 1
+        new_idx = next_history_index(items, self._history_nav_index, direction, self._history_draft)
         if new_idx == self._history_nav_index:
             return
         self._history_nav_index = new_idx
-
-        if new_idx == -1:
-            # 恢复草稿
-            self._set_search_text(self._history_draft)
-            return
-
-        self._set_search_text(items[new_idx])
+        self._set_search_text(self._history_draft if new_idx == -1 else items[new_idx])
 
     def _reset_line_click(self) -> None:
         self._line_click_timer.invalidate()

@@ -56,8 +56,8 @@ from config.runtime import (
 )
 from config.theme import THEME_COLORS
 from config.ui import DEFAULT_DISPLAY_FONT_SIZE_PT, EMOJI_BUTTON_TEXTS
-from gui.emoji_button import EmojiButton
-from gui.document_search import DocumentSearch, sync_search_history
+from gui.emoji_button import DoubleClickEmojiButton, EmojiButton
+from gui.document_search import DocumentSearch, next_history_index, sync_search_history
 from gui.line_number_gutter import LineNumberGutter
 from gui.rounded_scroll_bar import RoundedScrollBar, configure_combo_popup
 from gui.selection_counter import SelectionCounter
@@ -117,7 +117,7 @@ class TerminalReceivePanel(QWidget):
         self._suppress_scroll_signal = False
         self._decoder_encoding = config.encoding
         self._decoder = codecs.getincrementaldecoder(config.encoding)(errors="replace")
-        self._hist_nav_index: int = -1
+        self._hist_nav_index: int | None = -1
         self._hist_draft: str = ""
         self._syncing_search_text = False
         self._search_history: list[str] = []
@@ -225,6 +225,7 @@ class TerminalReceivePanel(QWidget):
         text = self._selected_terminal_text or self._edit.textCursor().selectedText()
         if text:
             self._search_btn.setChecked(True)
+            self._hist_nav_index = -1
             self._set_search_text(text)
             self._highlight_terminal_search()
             self._search_input.setFocus()
@@ -359,6 +360,7 @@ class TerminalReceivePanel(QWidget):
         self._search_input.setFont(get_default_font())
         self._search_input.setPlaceholderText("检索终端文本…")
         self._search_input.setClearButtonEnabled(True)
+        self._search_input.installEventFilter(self)
         self._search_input.textChanged.connect(self._on_search_text_changed)
         self._search_input.returnPressed.connect(self._commit_search_history)
         self._search_combo.activated.connect(lambda _: self._commit_search_history())
@@ -374,9 +376,9 @@ class TerminalReceivePanel(QWidget):
         self._search_next_btn.clicked.connect(self._on_search_next_match)
         sr.addWidget(self._search_next_btn, alignment=Qt.AlignmentFlag.AlignVCenter)
 
-        clear_hist_btn = EmojiButton(EMOJI_BUTTON_TEXTS["clear"], size=search_h)
-        clear_hist_btn.setToolTip("清除检索历史")
-        clear_hist_btn.clicked.connect(self._clear_search_history)
+        clear_hist_btn = DoubleClickEmojiButton(EMOJI_BUTTON_TEXTS["clear"], size=search_h)
+        clear_hist_btn.setToolTip("双击清空检索历史")
+        clear_hist_btn.doubleClicked.connect(self._clear_search_history)
         sr.addWidget(clear_hist_btn, alignment=Qt.AlignmentFlag.AlignVCenter)
 
         self._case_chk = EmojiButton(EMOJI_BUTTON_TEXTS["search_case"], checkable=True, size=search_h)
@@ -1189,27 +1191,13 @@ class TerminalReceivePanel(QWidget):
 
     def _search_hist_nav(self, direction: int) -> None:
         items = self._search_history
-        if not items:
-            return
-
         if self._hist_nav_index == -1:
             self._hist_draft = self._search_input.text()
-            new_idx = 0 if direction > 0 else -1
-        else:
-            new_idx = self._hist_nav_index + direction
-
-        if new_idx < -1:
-            new_idx = -1
-        if new_idx >= len(items):
-            new_idx = len(items) - 1
+        new_idx = next_history_index(items, self._hist_nav_index, direction, self._hist_draft)
         if new_idx == self._hist_nav_index:
             return
-
         self._hist_nav_index = new_idx
-        if new_idx == -1:
-            self._set_search_text(self._hist_draft)
-            return
-        self._set_search_text(items[new_idx])
+        self._set_search_text(self._hist_draft if new_idx == -1 else items[new_idx])
 
     def _apply_extra_sel(self, start: int, end: int) -> None:
         if start == end:

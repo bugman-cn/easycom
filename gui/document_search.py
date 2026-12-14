@@ -5,7 +5,7 @@ from bisect import bisect_left, bisect_right
 from collections import deque
 from time import perf_counter
 
-from PySide6.QtCore import QObject, QEvent, QPoint, QSignalBlocker, QTimer, Signal
+from PySide6.QtCore import QObject, QEvent, QPoint, QSignalBlocker, QStringListModel, QTimer, Signal
 from PySide6.QtGui import QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import QComboBox, QTextEdit
 
@@ -13,28 +13,37 @@ from config.runtime import RX_SEARCH_MAX_MATCHES, SEARCH_DEBOUNCE_INTERVAL_MS, S
 from core.text_matching import SearchPattern
 
 
-def sync_search_history(combo: QComboBox, items: list[str], nav_index: int) -> int:
-    """仅刷新历史候选，保留本窗口的检索文本、光标、选区和导航项。"""
-    previous = combo.itemText(nav_index) if nav_index >= 0 else None
-    editor = combo.lineEdit()
-    text = editor.text()
-    cursor = editor.cursorPosition()
-    start, end = editor.selectionStart(), editor.selectionEnd()
-    popup_visible = combo.view().isVisible()
-    with QSignalBlocker(combo), QSignalBlocker(editor):
-        combo.clear()
-        combo.addItems(items)
-        combo.setCurrentIndex(-1)
-        combo.setEditText(text)
-        if start < 0:
-            editor.setCursorPosition(cursor)
-        elif cursor == start:
-            editor.setSelection(end, start - end)
+def next_history_index(items: list, index: int | None, direction: int, draft: str | dict) -> int | None:
+    """↑ 取更旧的记录，↓ 返回较新记录或草稿。-1 表示草稿，None 表示当前记录已被移除。"""
+    candidate = (index if index is not None else -1) + direction
+    # 首条记录与草稿相同时，两者只占一步，反向导航也直接回到草稿。
+    if candidate == 0 and items and items[0] == draft:
+        candidate += direction
+    if candidate >= len(items):
+        return index
+    return max(-1, candidate)
+
+
+def sync_search_history(combo: QComboBox, items: list[str], nav_index: int | None) -> int | None:
+    """仅刷新下拉候选，不重设编辑框的文本、选区或撤销栈。"""
+    previous = combo.currentText() if nav_index is None else combo.itemText(nav_index)
+    model = combo.model()
+    if not isinstance(model, QStringListModel):
+        model = QStringListModel(combo)
+        combo.setModel(model)
+    # 避免 QComboBox 收到 modelReset 后自动选中首项并改写输入框。
+    with QSignalBlocker(model):
+        model.setStringList(items)
+    view = combo.view()
+    view.reset()
+    if view.isVisible():
+        if items:
+            combo.showPopup()
         else:
-            editor.setSelection(start, end - start)
-    if popup_visible and items:
-        combo.showPopup()
-    return items.index(previous) if previous in items else -1
+            combo.hidePopup()
+    if nav_index == -1:
+        return -1
+    return items.index(previous) if previous in items else None
 
 
 class DocumentSearch(QObject):

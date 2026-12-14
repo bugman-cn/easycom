@@ -74,6 +74,7 @@ from config.layout import (
 from config.theme import FIXED_COLORS, THEME_COLORS
 from config.version import APP_NAME, APP_VERSION
 from core.serial_worker import SerialWorker
+from gui.editor_focus import EditorFocusFilter
 from gui.receive_panel import ReceivePanel
 from gui.send_panel import SendPanel
 from gui.serial_config_panel import SerialConfigPanel
@@ -239,6 +240,7 @@ class MainWindow(QMainWindow):
 
         # 自定义标题栏 + 内嵌菜单
         self.title_bar = TitleBar(self, self.windowTitle())
+        self._editor_focus = EditorFocusFilter(self, self.title_bar)
         self._build_menus()
         v.addWidget(self.title_bar)
 

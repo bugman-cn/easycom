@@ -8,6 +8,18 @@ from config.runtime import EXT_CMD_MAX_CONFIGS, EXT_CMD_MAX_ROWS
 from config.shared_data import atomic_write_json, json_lock
 
 
+class CommandProfilesFullError(Exception):
+    """其他窗口已创建最后一份可用配置。"""
+
+
+class CommandRowsFullError(Exception):
+    """其他窗口同时新增命令，合并后的数量超出上限。"""
+
+    def __init__(self, latest: list[dict]) -> None:
+        super().__init__("扩展命令行数超出上限")
+        self.latest = latest
+
+
 def _merge_rows(base: list[dict], edited: list[dict], latest: list[dict]) -> list[dict]:
     """按稳定行 ID 合并本次修改。删除优先，HEX 与其转换后的文本一起保存。"""
     original = {item["id"]: item for item in base}
@@ -28,7 +40,9 @@ def _merge_rows(base: list[dict], edited: list[dict], latest: list[dict]) -> lis
                 row["note"] = after.get("note", "")
             merged[key] = row
     for key, item in local.items():
-        if key not in original and len(merged) < EXT_CMD_MAX_ROWS:
+        if key not in original and key not in merged:
+            if len(merged) >= EXT_CMD_MAX_ROWS:
+                raise CommandRowsFullError(latest)
             merged[key] = item
 
     # 仅在本窗口拖动排序时采用本地顺序，保留另一窗口新增的命令。
@@ -68,13 +82,18 @@ class CommandStore:
     def update_index(self, *, select: int | None = None, rename: tuple[int, str] | None = None,
                      add: bool = False, remove: int | None = None) -> dict:
         """仅修改指定项目。current 是下次启动的默认值，不控制已打开的窗口。"""
+        # 首次展开只需要读取现有索引，不与正在保存命令的窗口争锁。
+        if not add and select is None and remove is None and rename is None and self._index.exists():
+            return self.read_index()
         with json_lock(self._index):
             index = self.read_index()
             files = index["files"]
             ids = [item["id"] for item in files]
             # 不复用删除的编号，避免迟到的写入改到新建配置。
             next_id = max(max(ids) + 1, index.get("next_id", 1))
-            if add and len(files) < EXT_CMD_MAX_CONFIGS:
+            if add:
+                if len(files) >= EXT_CMD_MAX_CONFIGS:
+                    raise CommandProfilesFullError
                 atomic_write_json(self._dir / f"cmd_{next_id}.json", [])
                 files.append({"id": next_id, "note": ""})
                 index["current"] = next_id
@@ -82,8 +101,10 @@ class CommandStore:
                 pos = ids.index(remove)
                 del files[pos]
                 if not files:
-                    files.append({"id": 1, "note": ""})
-                    atomic_write_json(self._dir / "cmd_1.json", [])
+                    # 重置也换用新编号，旧窗口未提交的名称和命令不能写到新配置。
+                    files.append({"id": next_id, "note": ""})
+                    atomic_write_json(self._dir / f"cmd_{next_id}.json", [])
+                    next_id += 1
                 index["current"] = files[min(pos, len(files) - 1)]["id"]
                 index["next_id"] = next_id
             elif rename and rename[0] in ids:

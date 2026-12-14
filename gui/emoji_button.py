@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
+from time import monotonic
 
 from PySide6.QtCore import (
     QEvent,
@@ -20,9 +21,10 @@ from PySide6.QtCore import (
     QSize,
     Qt,
     QTimer,
+    Signal,
 )
-from PySide6.QtGui import QIcon
-from PySide6.QtWidgets import QLabel, QPushButton
+from PySide6.QtGui import QIcon, QMouseEvent
+from PySide6.QtWidgets import QApplication, QLabel, QPushButton
 
 from config.app_config import config
 from config.layout import (
@@ -295,3 +297,32 @@ class EmojiButton(QPushButton):
         if self._popup_anim:
             self._popup_anim.stop()
             self._popup_anim = None
+
+
+class DoubleClickEmojiButton(EmojiButton):
+    """使用系统双击判定。删除操作只连接 doubleClicked，避免单击或空格触发。"""
+
+    doubleClicked = Signal()
+    _first_press: float | None = None
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        self._first_press = monotonic() if event.button() == Qt.MouseButton.LeftButton else None
+        super().mousePressEvent(event)
+
+    def hideEvent(self, event) -> None:
+        # 切换配置或回收命令行后，原来的第一次点击失效。
+        self._first_press = None
+        super().hideEvent(event)
+
+    def changeEvent(self, event) -> None:
+        if event.type() == QEvent.Type.EnabledChange:
+            self._first_press = None
+        super().changeEvent(event)
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        event.accept()
+        # Qt 根据窗口内坐标派发双击；同步重排后，第二次点击可能落到另一个按钮。
+        first, self._first_press = self._first_press, None
+        if (event.button() == Qt.MouseButton.LeftButton and first is not None
+                and (monotonic() - first) * 1000 <= QApplication.doubleClickInterval()):
+            self.doubleClicked.emit()
