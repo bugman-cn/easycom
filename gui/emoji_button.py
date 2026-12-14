@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+from functools import lru_cache
 from pathlib import Path
 
 from PySide6.QtCore import (
@@ -51,17 +52,27 @@ _ICON_DARK_DIR = Path(__file__).resolve().parent.parent / "icon" / "emoji-dark"
 
 
 def get_emoji_icon_path(text: str, theme: str | None = None) -> Path | None:
+    return _icon_path(text, theme or config.theme)
+
+
+@lru_cache(maxsize=256)
+def _icon_path(text: str, theme: str) -> Path | None:
     cps = [ord(ch) for ch in text if ord(ch) not in (0xFE0F, 0x200D)]
     if not cps:
         return None
 
-    icon_dir = _ICON_DARK_DIR if (theme or config.theme) == "dark" else _ICON_LIGHT_DIR
+    icon_dir = _ICON_DARK_DIR if theme == "dark" else _ICON_LIGHT_DIR
     direct_path = icon_dir / ("u" + "_".join(f"{cp:04x}" for cp in cps) + ".png")
     if direct_path.is_file():
         return direct_path
 
     first_path = icon_dir / f"u{cps[0]:04x}.png"
     return first_path if first_path.is_file() else None
+
+
+@lru_cache(maxsize=256)
+def _icon(path: Path) -> QIcon:
+    return QIcon(str(path))
 
 
 class EmojiButton(QPushButton):
@@ -87,6 +98,7 @@ class EmojiButton(QPushButton):
     ) -> None:
         super().__init__("", parent)
         self._btn_text = text
+        self._icon_key = None
         self._circular = circular
         self._checked_background = checked_background
         self.setFixedSize(size, size)
@@ -120,6 +132,10 @@ class EmojiButton(QPushButton):
         return get_emoji_icon_path(text)
 
     def _apply_icon_or_text(self) -> None:
+        key = (config.theme, self._btn_text)
+        if self._icon_key == key:
+            return
+        self._icon_key = key
         icon_path = self._icon_path_for_text(self._btn_text)
         if icon_path is None:
             self.setText(self._btn_text)
@@ -127,7 +143,7 @@ class EmojiButton(QPushButton):
             return
 
         self.setText("")
-        self.setIcon(QIcon(str(icon_path)))
+        self.setIcon(_icon(icon_path))
 
     def _on_toggled(self, _checked: bool) -> None:
         self._refresh_style()

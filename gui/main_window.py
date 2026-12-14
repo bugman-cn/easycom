@@ -886,8 +886,6 @@ class MainWindow(QMainWindow):
         self.receive_panel.set_ts_color(config.ts_color_dark if mode == "dark" else config.ts_color_light)
         # 主题切换时更新检索高亮有效颜色
         self.receive_panel.refresh_search_color()
-        if self.receive_panel.ts_chk.isChecked():
-            self._rebuild_if_needed()
 
     def _on_serial_mode_toggled(self, enabled: bool) -> None:
         target_mode = "terminal" if enabled else "normal"
@@ -1519,12 +1517,6 @@ class MainWindow(QMainWindow):
         self.receive_panel.set_ts_color(
             config.ts_color_dark if config.theme == "dark" else config.ts_color_light
         )
-        self._rebuild_if_needed()
-
-    def _rebuild_if_needed(self) -> None:
-        """如果接收区处于需重建状态（时间戳/HEX 开启），触发重建。"""
-        if self.receive_panel.ts_chk.isChecked() or self.receive_panel.hex_chk.isChecked():
-            self.receive_panel._rebuild_view()
 
     def _on_buffer_size_settings(self) -> None:
         """弹出缓冲区大小设置对话框(范围 1~128 MB)"""
@@ -1568,10 +1560,13 @@ class MainWindow(QMainWindow):
 
     def _on_rx_color_hilight(self) -> None:
         """编辑关键词分组，确认后才保存并刷新接收区。"""
-        dlg = KeywordConfigDialog(self, rx_color_hilight.items)
+        original = rx_color_hilight.items
+        dlg = KeywordConfigDialog(self, original)
         if dlg.exec() == QDialog.DialogCode.Accepted:
-            rx_color_hilight.save(dlg.groups())
-            self.receive_panel.set_rx_color_hilights(rx_color_hilight.items)
+            groups = dlg.groups()
+            if groups != original:
+                rx_color_hilight.save(groups)
+                self.receive_panel.set_rx_color_hilights(rx_color_hilight.items)
         dlg.deleteLater()
 
     def _on_encoding_menu_sync(self, encoding: str) -> None:

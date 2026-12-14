@@ -67,7 +67,7 @@ from config.app_config import config, search_history
 from gui.color_picker import ColorPickerDialog
 from gui.emoji_button import EmojiButton
 from gui.document_search import DocumentSearch
-from gui.keyword_highlighter import KeywordHighlighter, RX_TEXT_KIND, RX_PLAIN, RX_ANSI
+from gui.keyword_highlighter import KeywordHighlighter, RX_TEXT_KIND, RX_PLAIN, RX_ANSI, RX_TIMESTAMP
 from gui.line_number_gutter import LineNumberGutter
 from gui.rounded_scroll_bar import RoundedScrollBar, configure_combo_popup
 from gui.selection_counter import SelectionCounter
@@ -111,12 +111,13 @@ class ReceivePanel(QWidget):
         self._buffer_limit = self.BUFFER_DEFAULT_MB * 1024 * 1024
         self._ts_color = config.ts_color_dark if config.theme == "dark" else config.ts_color_light
         self._ts_fmt = QTextCharFormat()
+        self._ts_fmt.setProperty(RX_TEXT_KIND, RX_TIMESTAMP)
         self._ts_fmt.setForeground(QColor(self._ts_color))
+        self._has_timestamps = False
         self._default_fmt = QTextCharFormat()
         self._default_fmt.setProperty(RX_TEXT_KIND, RX_PLAIN)
         self._echo_fmt = QTextCharFormat()
         self._echo_fmt.setForeground(QColor(FIXED_COLORS["echo"]))
-        self._rx_hilights: list[dict] = []  # [{"color": "#FF0000", "texts": ["Error"], "fmt": QTextCharFormat}]
         self._encoding = "GBK"
         self._line_buf = bytearray()
         self._line_scan = 0  # 未扫描的起点，允许末尾 CR 与下一帧 LF 配对
@@ -457,6 +458,8 @@ class ReceivePanel(QWidget):
         diagnostic_event(logging.INFO, f"清空接收区开始 mode=normal; blocks={self.view.document().blockCount()}; buffered_bytes={self._total_bytes}")
         self._reset_line_click()
         self._lines.clear()
+        self._has_timestamps = False
+        self._keywords.set_timestamp_format(None)
         self._line_buf.clear()
         self._line_scan = 0
         self._pending_breaks.clear()
@@ -544,8 +547,7 @@ class ReceivePanel(QWidget):
         config.search_color_dark = self._search_color_dark
         config.search_color_light = self._search_color_light
         config.search_opacity = self._search_opacity
-        self._refresh_search_color()
-        self._highlight_search()
+        self.refresh_search_color()
 
     def _refresh_search_color(self) -> None:
         """根据当前主题选择检索高亮颜色并刷新按钮。"""
@@ -555,7 +557,7 @@ class ReceivePanel(QWidget):
     def refresh_search_color(self) -> None:
         """外部调用：主题切换时刷新检索高亮颜色。"""
         self._refresh_search_color()
-        self._highlight_search()
+        self._render_search_highlights()
 
     def _search_bg_color(self) -> QColor:
         """返回带透明度的检索高亮背景色。"""
@@ -1046,36 +1048,17 @@ class ReceivePanel(QWidget):
     # ---------- 时间戳颜色 ----------
     def set_ts_color(self, color_hex: str) -> None:
         """设置时间戳显示颜色（HEX 格式如 '#90EE90'）。"""
+        if color_hex == self._ts_color:
+            return
         self._ts_color = color_hex
         self._ts_fmt.setForeground(QColor(color_hex))
+        if self._has_timestamps:
+            self._keywords.set_timestamp_format(self._ts_fmt)
 
     # ---------- RX 文本颜色高亮 ----------
     def set_rx_color_hilights(self, groups: list[dict]) -> None:
         """设置接收文本颜色过滤组，并立即重新应用到已显示内容。"""
-        self._rx_hilights = []
-        for g in groups:
-            fmt = QTextCharFormat()
-            fmt.setForeground(QColor(g["color"]))
-            flags = 0 if g.get("case_sensitive", False) else re.IGNORECASE
-            whole_word = bool(g.get("whole_word", False))
-            patterns = []
-            literals = []
-            for text in g.get("texts", []):
-                if not text:
-                    continue
-                pattern = re.escape(text)
-                if whole_word:
-                    pattern = r"(?<!\w)" + pattern + r"(?!\w)"
-                patterns.append(re.compile(pattern, flags))
-                literals.append(text)
-            self._rx_hilights.append({
-                "color": g["color"],
-                "enabled": bool(g.get("enabled", True)),
-                "fmt": fmt,
-                "patterns": patterns,
-                "literals": literals,
-            })
-        self._keywords.set_rules(self._rx_hilights)
+        self._keywords.set_rules(groups)
 
     @staticmethod
     @lru_cache(maxsize=256)
@@ -1114,6 +1097,7 @@ class ReceivePanel(QWidget):
             cursor.insertText("\n", sys_fmt)
         if config.ts_enabled:
             ts = format_timestamp(style=config.ts_format)
+            self._has_timestamps = True
             cursor.insertText(f"[{ts}] ", self._ts_fmt)
         cursor.insertText(text, sys_fmt)
         if auto:
@@ -1256,6 +1240,7 @@ class ReceivePanel(QWidget):
         if cursor.position() > 0:
             cursor.insertText("\n", self._default_fmt)
         if ts_on:
+            self._has_timestamps = True
             cursor.insertText(f"[{ts}] ", self._ts_fmt)
         cursor.insertText(echo_text, self._echo_fmt)
         if auto:
@@ -1312,8 +1297,7 @@ class ReceivePanel(QWidget):
         log_parts = [] if not replay and self.is_auto_saving() else None
         cursor = self.view.textCursor()
         cursor.movePosition(QTextCursor.MoveOperation.End)
-        cursor.beginEditBlock()
-        try:
+        with self._keywords.append_block(cursor):
             if not replay and all(
                 not is_echo and not ts_on and not hex_on and 27 not in data
                 for _ts, data, is_echo, ts_on, hex_on in lines
@@ -1333,8 +1317,6 @@ class ReceivePanel(QWidget):
                 # 旧版纯文本历史重建仅在已有内容时插入换行；混合批的空行另占一块。
                 empty_block = not replay or any(row[3] or row[4] for row in lines)
                 self._insert_mixed_lines(cursor, lines, log_parts, empty_block)
-        finally:
-            cursor.endEditBlock()
         if log_parts:
             self._write_log_parts(log_parts)
         if auto:
@@ -1376,6 +1358,7 @@ class ReceivePanel(QWidget):
                 log_parts.append(prefix + log_body + "\n")
             if ts_on:
                 flush_plain()
+                self._has_timestamps = True
                 cursor.insertText(prefix, self._ts_fmt)
             if is_echo:
                 flush_plain()

@@ -102,7 +102,7 @@ class KeywordEditorDialog(ThemedDialog):
 
 class _KeywordGroup(QGroupBox):
     def __init__(self, group: dict, parent: KeywordConfigDialog) -> None:
-        super().__init__(parent)
+        super().__init__(parent._group_layout.parentWidget())
         self._dialog = parent
         self._number = 1
         self._color = group["color"]
